@@ -1,0 +1,705 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{Duration, Utc};
+use rand::Rng;
+use rsa::RsaPrivateKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::crypto::{
+    EncryptedAuthEnvelope, decrypt_auth_json, encrypt_auth_json, load_rsa_private_key,
+};
+use crate::error::{AudibleError, Result};
+use crate::locale::Locale;
+
+pub const APP_VERSION: &str = "4.60";
+pub const OS_VERSION: &str = "26.2";
+pub const SOFTWARE_VERSION: &str = "46000856";
+pub const DEVICE_TYPE: &str = "A2CZJZGLK2JJVM";
+
+/// Persisted Audible authentication data (schema-compatible with `audible` / `audible-cli`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthData {
+    pub adp_token: String,
+    pub device_private_key: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires: Option<f64>,
+    #[serde(default)]
+    pub website_cookies: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub store_authentication_cookie: Option<Value>,
+    #[serde(default)]
+    pub device_info: Option<Value>,
+    #[serde(default)]
+    pub customer_info: Option<Value>,
+    #[serde(default)]
+    pub locale_code: Option<String>,
+    #[serde(default)]
+    pub with_username: bool,
+    #[serde(default)]
+    pub activation_bytes: Option<String>,
+}
+
+/// Loaded Authenticator ready to sign Audible API requests.
+#[derive(Debug, Clone)]
+pub struct Authenticator {
+    pub data: AuthData,
+    pub locale: Locale,
+    pub private_key: RsaPrivateKey,
+    pub source_path: Option<PathBuf>,
+}
+
+impl Authenticator {
+    pub fn from_auth_data(data: AuthData, locale_override: Option<&str>) -> Result<Self> {
+        let code = locale_override
+            .or(data.locale_code.as_deref())
+            .unwrap_or("us");
+        let locale = Locale::from_country_code(code)?;
+        let private_key = load_rsa_private_key(&data.device_private_key)?;
+        Ok(Self {
+            data,
+            locale,
+            private_key,
+            source_path: None,
+        })
+    }
+
+    pub fn from_file(
+        path: &Path,
+        password: Option<&str>,
+        locale_override: Option<&str>,
+    ) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let json_val: Value = serde_json::from_str(&raw)?;
+
+        let data: AuthData = if json_val.get("ciphertext").is_some()
+            && json_val.get("salt").is_some()
+            && json_val.get("iv").is_some()
+        {
+            let pwd = password.ok_or_else(|| {
+                AudibleError::Auth(format!(
+                    "Auth file '{}' is encrypted. Set AUDIBLE_AUTH_PASSWORD or re-authenticate without encryption via `audible-mcp auth`.",
+                    path.display()
+                ))
+            })?;
+            let envelope: EncryptedAuthEnvelope = serde_json::from_value(json_val)?;
+            let decrypted = decrypt_auth_json(&envelope, pwd)?;
+            serde_json::from_str(&decrypted)?
+        } else {
+            serde_json::from_value(json_val)?
+        };
+
+        let mut auth = Self::from_auth_data(data, locale_override)?;
+        auth.source_path = Some(path.to_path_buf());
+        Ok(auth)
+    }
+
+    pub fn save_to_file(&self, path: &Path, password: Option<&str>) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let plaintext = serde_json::to_string_pretty(&self.data)?;
+        let output = if let Some(pwd) = password {
+            let env = encrypt_auth_json(&plaintext, pwd)?;
+            serde_json::to_string_pretty(&env)?
+        } else {
+            plaintext
+        };
+        std::fs::write(path, output)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn is_access_token_expired(&self) -> bool {
+        match self.data.expires {
+            Some(exp) => (Utc::now().timestamp() as f64) >= (exp - 60.0),
+            None => true,
+        }
+    }
+
+    /// Refresh the OAuth access token using the stored `refresh_token`.
+    pub async fn refresh_access_token(&mut self, http: &reqwest::Client) -> Result<String> {
+        let refresh_token =
+            self.data.refresh_token.clone().ok_or_else(|| {
+                AudibleError::Auth("No refresh_token present in auth data.".into())
+            })?;
+
+        let url = format!(
+            "{}/auth/token",
+            self.locale.auth_api_base_url(self.data.with_username)
+        );
+        let form = [
+            ("app_name", "Audible"),
+            ("app_version", APP_VERSION),
+            ("source_token", refresh_token.as_str()),
+            ("requested_token_type", "access_token"),
+            ("source_token_type", "refresh_token"),
+        ];
+
+        let resp = http.post(&url).form(&form).send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        let body: Value = serde_json::from_str(&text)?;
+        let access_token = body["access_token"]
+            .as_str()
+            .ok_or_else(|| AudibleError::Auth("Missing access_token in refresh response".into()))?
+            .to_string();
+        let expires_in = body["expires_in"]
+            .as_i64()
+            .or_else(|| body["expires_in"].as_str().and_then(|s| s.parse().ok()))
+            .unwrap_or(3600);
+        let expires = (Utc::now() + Duration::seconds(expires_in)).timestamp() as f64;
+
+        self.data.access_token = Some(access_token.clone());
+        self.data.expires = Some(expires);
+        Ok(access_token)
+    }
+
+    /// Deregister this Audible device from Amazon.
+    pub async fn deregister(
+        &mut self,
+        http: &reqwest::Client,
+        deregister_all: bool,
+    ) -> Result<Value> {
+        let token = if self.is_access_token_expired() || self.data.access_token.is_none() {
+            self.refresh_access_token(http).await?
+        } else {
+            self.data.access_token.clone().unwrap()
+        };
+
+        let url = format!(
+            "{}/auth/deregister",
+            self.locale.auth_api_base_url(self.data.with_username)
+        );
+        let resp = http
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&json!({
+                "deregister_all_existing_accounts": deregister_all
+            }))
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+}
+
+/// Configuration structure compatible with `audible-cli`'s `config.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AudibleConfigFile {
+    #[serde(rename = "APP", default)]
+    pub app: BTreeMap<String, toml::Value>,
+    #[serde(default)]
+    pub profile: BTreeMap<String, ProfileEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProfileEntry {
+    pub auth_file: String,
+    #[serde(default)]
+    pub country_code: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedAuthConfig {
+    pub source: String,
+    pub auth_file: PathBuf,
+    pub profile: Option<String>,
+    pub locale: Option<String>,
+}
+
+/// Return the default Audible config directory (`AUDIBLE_CONFIG_DIR`, `~/.audible`, or OS config dir).
+pub fn default_config_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("AUDIBLE_CONFIG_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return expand_tilde(&env_dir);
+    }
+    if let Some(home) = dirs::home_dir() {
+        let dot_audible = home.join(".audible");
+        if dot_audible.exists() {
+            return dot_audible;
+        }
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        let audible_cfg = cfg.join("Audible");
+        if audible_cfg.exists() {
+            return audible_cfg;
+        }
+        let audible_lower = cfg.join("audible");
+        if audible_lower.exists() {
+            return audible_lower;
+        }
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".audible"))
+        .unwrap_or_else(|| PathBuf::from(".audible"))
+}
+
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+pub fn load_config_file(config_dir: &Path) -> Option<AudibleConfigFile> {
+    let cfg_path = config_dir.join("config.toml");
+    let raw = std::fs::read_to_string(cfg_path).ok()?;
+    toml::from_str(&raw).ok()
+}
+
+pub fn save_profile_to_config(
+    config_dir: &Path,
+    profile_name: &str,
+    auth_file: &Path,
+    country_code: &str,
+    make_primary: bool,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(config_dir)?;
+    let cfg_path = config_dir.join("config.toml");
+    let mut cfg = load_config_file(config_dir).unwrap_or_default();
+
+    let rel_or_abs = auth_file
+        .strip_prefix(config_dir)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| auth_file.to_string_lossy().into_owned());
+
+    cfg.profile.insert(
+        profile_name.to_string(),
+        ProfileEntry {
+            auth_file: rel_or_abs,
+            country_code: Some(country_code.to_string()),
+            extra: BTreeMap::new(),
+        },
+    );
+
+    if make_primary || !cfg.app.contains_key("primary_profile") {
+        cfg.app.insert(
+            "primary_profile".to_string(),
+            toml::Value::String(profile_name.to_string()),
+        );
+    }
+
+    let serialized = toml::to_string_pretty(&cfg)?;
+    std::fs::write(&cfg_path, serialized)?;
+    Ok(cfg_path)
+}
+
+/// Resolve which auth file and locale to use (without reading secrets).
+pub fn resolve_auth_config(profile: Option<&str>) -> Result<ResolvedAuthConfig> {
+    let env_auth_file = std::env::var("AUDIBLE_AUTH_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_profile = std::env::var("AUDIBLE_PROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_locale = std::env::var("AUDIBLE_LOCALE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let target_profile = profile.map(|s| s.to_string()).or(env_profile);
+
+    // 1. Direct AUDIBLE_AUTH_FILE when no explicit profile requested
+    if let Some(auth_file_str) = env_auth_file
+        && target_profile.is_none()
+    {
+        let path = expand_tilde(&auth_file_str);
+        if !path.is_file() {
+            return Err(AudibleError::Auth(format!(
+                "AUDIBLE_AUTH_FILE points to missing file: {}",
+                path.display()
+            )));
+        }
+        return Ok(ResolvedAuthConfig {
+            source: "env:AUDIBLE_AUTH_FILE".into(),
+            auth_file: path,
+            profile: None,
+            locale: env_locale,
+        });
+    }
+
+    // 2. config.toml profile resolution
+    let cfg_dir = default_config_dir();
+    if let Some(cfg) = load_config_file(&cfg_dir) {
+        let primary = cfg
+            .app
+            .get("primary_profile")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let selected = target_profile.clone().or(primary);
+
+        if let Some(sel) = selected {
+            let entry = cfg.profile.get(&sel).ok_or_else(|| {
+                let avail: Vec<_> = cfg.profile.keys().cloned().collect();
+                AudibleError::Auth(format!(
+                    "Audible profile '{sel}' not found. Available profiles: {}",
+                    if avail.is_empty() {
+                        "none".to_string()
+                    } else {
+                        avail.join(", ")
+                    }
+                ))
+            })?;
+
+            let mut path = expand_tilde(&entry.auth_file);
+            if !path.is_absolute() {
+                path = cfg_dir.join(path);
+            }
+            if !path.is_file() {
+                return Err(AudibleError::Auth(format!(
+                    "Auth file for profile '{sel}' not found: {}",
+                    path.display()
+                )));
+            }
+            return Ok(ResolvedAuthConfig {
+                source: "config.toml".into(),
+                auth_file: path,
+                profile: Some(sel),
+                locale: env_locale.or_else(|| entry.country_code.clone()),
+            });
+        }
+    }
+
+    // 3. Fallback default ~/.audible/audible.json
+    let fallback = cfg_dir.join("audible.json");
+    if fallback.is_file() {
+        return Ok(ResolvedAuthConfig {
+            source: "default:audible.json".into(),
+            auth_file: fallback,
+            profile: None,
+            locale: env_locale,
+        });
+    }
+
+    Err(AudibleError::Auth(
+        "No Audible authentication found. Run `audible-mcp auth` in your terminal to sign in, or set `AUDIBLE_AUTH_FILE=/path/to/auth.json`.".into(),
+    ))
+}
+
+/// Load a ready-to-use [`Authenticator`] from environment or config profile.
+pub fn load_authenticator(
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<(Authenticator, ResolvedAuthConfig)> {
+    let resolved = resolve_auth_config(profile)?;
+    let env_pwd = std::env::var("AUDIBLE_AUTH_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let pwd = password.or(env_pwd.as_deref());
+    let auth = Authenticator::from_file(&resolved.auth_file, pwd, resolved.locale.as_deref())?;
+    Ok((auth, resolved))
+}
+
+/// Return configured profiles and env status without exposing any secrets.
+pub fn list_profiles_info() -> Value {
+    let cfg_dir = default_config_dir();
+    let cfg = load_config_file(&cfg_dir);
+    let primary = cfg.as_ref().and_then(|c| {
+        c.app
+            .get("primary_profile")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    });
+
+    let mut profiles = Vec::new();
+    if let Some(c) = &cfg {
+        for (name, entry) in &c.profile {
+            let mut p = expand_tilde(&entry.auth_file);
+            if !p.is_absolute() {
+                p = cfg_dir.join(p);
+            }
+            profiles.push(json!({
+                "name": name,
+                "is_primary": primary.as_deref() == Some(name.as_str()),
+                "country_code": entry.country_code,
+                "auth_file": p.to_string_lossy(),
+                "auth_file_exists": p.is_file(),
+            }));
+        }
+    }
+
+    let env_auth = std::env::var("AUDIBLE_AUTH_FILE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    json!({
+        "config_dir": cfg_dir.to_string_lossy(),
+        "primary_profile": primary,
+        "profiles": profiles,
+        "env": {
+            "AUDIBLE_AUTH_FILE": env_auth,
+            "AUDIBLE_PROFILE": std::env::var("AUDIBLE_PROFILE").ok(),
+            "AUDIBLE_LOCALE": std::env::var("AUDIBLE_LOCALE").ok(),
+            "AUDIBLE_AUTH_PASSWORD_SET": std::env::var("AUDIBLE_AUTH_PASSWORD").map(|s| !s.is_empty()).unwrap_or(false),
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OAuth PKCE External Browser Login & Device Registration (pure Rust)
+// ---------------------------------------------------------------------------
+
+pub fn build_device_serial() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut rng = rand::thread_rng();
+    (0..40)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+pub fn build_client_id(serial: &str) -> String {
+    let raw = format!("{serial}#{DEVICE_TYPE}");
+    hex::encode(raw.as_bytes())
+}
+
+pub fn create_code_verifier() -> String {
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+pub fn create_s256_code_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+pub struct OAuthSession {
+    pub oauth_url: String,
+    pub serial: String,
+    pub code_verifier: String,
+    pub locale: Locale,
+    pub with_username: bool,
+}
+
+/// Build the Amazon/Audible OAuth PKCE sign-in URL for external browser login.
+pub fn build_oauth_session(
+    locale: Locale,
+    serial: Option<String>,
+    with_username: bool,
+) -> Result<OAuthSession> {
+    if with_username && !matches!(locale.domain.as_str(), "de" | "com" | "co.uk") {
+        return Err(AudibleError::InvalidInput(
+            "Login with Audible username is only supported for DE, US, and UK marketplaces.".into(),
+        ));
+    }
+
+    let serial = serial.unwrap_or_else(build_device_serial);
+    let client_id = build_client_id(&serial);
+    let code_verifier = create_code_verifier();
+    let code_challenge = create_s256_code_challenge(&code_verifier);
+
+    let (base_url, return_to, assoc_handle, page_id) = if with_username {
+        (
+            format!("https://www.audible.{}/ap/signin", locale.domain),
+            format!("https://www.audible.{}/ap/maplanding", locale.domain),
+            format!("amzn_audible_ios_lap_{}", locale.country_code),
+            "amzn_audible_ios_privatepool",
+        )
+    } else {
+        (
+            format!("https://www.amazon.{}/ap/signin", locale.domain),
+            format!("https://www.amazon.{}/ap/maplanding", locale.domain),
+            format!("amzn_audible_ios_{}", locale.country_code),
+            "amzn_audible_ios",
+        )
+    };
+
+    let mut url = Url::parse(&base_url)?;
+    url.query_pairs_mut()
+        .append_pair("openid.oa2.response_type", "code")
+        .append_pair("openid.oa2.code_challenge_method", "S256")
+        .append_pair("openid.oa2.code_challenge", &code_challenge)
+        .append_pair("openid.return_to", &return_to)
+        .append_pair("openid.assoc_handle", &assoc_handle)
+        .append_pair(
+            "openid.identity",
+            "http://specs.openid.net/auth/2.0/identifier_select",
+        )
+        .append_pair("pageId", page_id)
+        .append_pair("accountStatusPolicy", "P1")
+        .append_pair(
+            "openid.claimed_id",
+            "http://specs.openid.net/auth/2.0/identifier_select",
+        )
+        .append_pair("openid.mode", "checkid_setup")
+        .append_pair("openid.ns.oa2", "http://www.amazon.com/ap/ext/oauth/2")
+        .append_pair("openid.oa2.client_id", &format!("device:{client_id}"))
+        .append_pair(
+            "openid.ns.pape",
+            "http://specs.openid.net/extensions/pape/1.0",
+        )
+        .append_pair("marketPlaceId", &locale.market_place_id)
+        .append_pair("openid.oa2.scope", "device_auth_access")
+        .append_pair("forceMobileLayout", "true")
+        .append_pair("openid.ns", "http://specs.openid.net/auth/2.0")
+        .append_pair("openid.pape.max_auth_age", "0");
+
+    Ok(OAuthSession {
+        oauth_url: url.to_string(),
+        serial,
+        code_verifier,
+        locale,
+        with_username,
+    })
+}
+
+/// Extract `openid.oa2.authorization_code` from the redirect URL copied after browser login.
+pub fn extract_authorization_code(redirect_url: &str) -> Result<String> {
+    let url = Url::parse(redirect_url.trim())?;
+    for (k, v) in url.query_pairs() {
+        if k == "openid.oa2.authorization_code" && !v.is_empty() {
+            return Ok(v.into_owned());
+        }
+    }
+    Err(AudibleError::Auth(
+        "Redirect URL does not contain `openid.oa2.authorization_code` query parameter.".into(),
+    ))
+}
+
+/// Exchange the OAuth authorization code for ADP token, RSA device private key, and OAuth tokens.
+pub async fn register_device(
+    http: &reqwest::Client,
+    session: &OAuthSession,
+    authorization_code: &str,
+) -> Result<Authenticator> {
+    let body = json!({
+        "requested_token_type": [
+            "bearer",
+            "mac_dms",
+            "website_cookies",
+            "store_authentication_cookie",
+        ],
+        "cookies": {
+            "website_cookies": [],
+            "domain": format!(".amazon.{}", session.locale.domain),
+        },
+        "registration_data": {
+            "domain": "Device",
+            "app_version": APP_VERSION,
+            "device_serial": session.serial,
+            "device_type": DEVICE_TYPE,
+            "device_name": "%FIRST_NAME%%FIRST_NAME_POSSESSIVE_STRING%%DUPE_STRATEGY_1ST%Audible for iPhone",
+            "os_version": OS_VERSION,
+            "software_version": SOFTWARE_VERSION,
+            "device_model": "iPhone",
+            "app_name": "Audible",
+        },
+        "auth_data": {
+            "client_id": build_client_id(&session.serial),
+            "authorization_code": authorization_code,
+            "code_verifier": session.code_verifier,
+            "code_algorithm": "SHA-256",
+            "client_domain": "DeviceLegacy",
+        },
+        "requested_extensions": ["device_info", "customer_info"],
+    });
+
+    let url = format!(
+        "{}/auth/register",
+        session.locale.auth_api_base_url(session.with_username)
+    );
+    let resp = http.post(&url).json(&body).send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    if !status.is_success() {
+        return Err(AudibleError::ApiStatus {
+            status: status.as_u16(),
+            body: text,
+        });
+    }
+
+    let parsed: Value = serde_json::from_str(&text)?;
+    let success = parsed
+        .pointer("/response/success")
+        .ok_or_else(|| AudibleError::Auth(format!("Unexpected register response: {text}")))?;
+    let tokens = &success["tokens"];
+
+    let adp_token = tokens
+        .pointer("/mac_dms/adp_token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AudibleError::Auth("Missing adp_token in register response".into()))?
+        .to_string();
+    let device_private_key = tokens
+        .pointer("/mac_dms/device_private_key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            AudibleError::Auth("Missing device_private_key in register response".into())
+        })?
+        .to_string();
+    let access_token = tokens
+        .pointer("/bearer/access_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let refresh_token = tokens
+        .pointer("/bearer/refresh_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let expires_s = tokens
+        .pointer("/bearer/expires_in")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(3600);
+    let expires = Some((Utc::now() + Duration::seconds(expires_s)).timestamp() as f64);
+
+    let website_cookies = tokens
+        .get("website_cookies")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            let mut map = BTreeMap::new();
+            for cookie in arr {
+                if let (Some(name), Some(val)) = (
+                    cookie.get("Name").and_then(|x| x.as_str()),
+                    cookie.get("Value").and_then(|x| x.as_str()),
+                ) {
+                    map.insert(name.to_string(), val.replace('"', ""));
+                }
+            }
+            map
+        });
+
+    let auth_data = AuthData {
+        adp_token,
+        device_private_key,
+        access_token,
+        refresh_token,
+        expires,
+        website_cookies,
+        store_authentication_cookie: tokens.get("store_authentication_cookie").cloned(),
+        device_info: success.pointer("/extensions/device_info").cloned(),
+        customer_info: success.pointer("/extensions/customer_info").cloned(),
+        locale_code: Some(session.locale.country_code.clone()),
+        with_username: session.with_username,
+        activation_bytes: None,
+    };
+
+    Authenticator::from_auth_data(auth_data, Some(&session.locale.country_code))
+}
