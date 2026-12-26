@@ -4,17 +4,17 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use rmcp::ServiceExt;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tracing_subscriber::EnvFilter;
 
 use audible_mcp::auth::{
-    build_oauth_session, default_config_dir, extract_authorization_code, list_profiles_info,
-    load_authenticator, register_device, save_profile_to_config,
+    build_oauth_session, convert_auth_file, default_config_dir, extract_authorization_code,
+    list_profiles_info, load_authenticator, register_device, remove_profile_from_config,
+    save_profile_to_config,
 };
 use audible_mcp::client::AudibleClient;
+use audible_mcp::crypto::AuthFileFormat;
 use audible_mcp::locale::Locale;
-use audible_mcp::server::AudibleMcpServer;
+use audible_mcp::server::{AudibleMcpServer, build_http_router};
 
 #[derive(Parser)]
 #[command(
@@ -30,14 +30,23 @@ struct Cli {
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum Transport {
     Stdio,
+    #[value(alias = "http")]
     StreamableHttp,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum EncryptFormat {
+    /// JSON envelope encryption (audible-cli default).
+    Json,
+    /// Raw binary bytes encryption (audible Python `encryption="bytes"`).
+    Bytes,
 }
 
 #[derive(Subcommand)]
 enum Commands {
     /// Run the Audible MCP server (default: stdio).
     Serve {
-        /// MCP transport protocol.
+        /// MCP transport protocol ('stdio' or 'http' / 'streamable-http').
         #[arg(long, value_enum, default_value_t = Transport::Stdio)]
         transport: Transport,
         /// Host to bind when using streamable-http transport.
@@ -46,8 +55,15 @@ enum Commands {
         /// Port to bind when using streamable-http transport.
         #[arg(long, default_value_t = 8000)]
         port: u16,
+        /// Enable lazy tool-loading mode (exposes only 3 meta-tools: search_tools, describe_tool, call_tool).
+        #[arg(long, env = "AUDIBLE_MCP_LAZY", default_value_t = false)]
+        lazy: bool,
+        /// Optional Bearer token required on HTTP /mcp requests.
+        #[arg(long, env = "AUDIBLE_MCP_AUTH_TOKEN")]
+        bearer_token: Option<String>,
     },
     /// Interactive pure-Rust OAuth PKCE browser login for Audible.
+    #[command(visible_alias = "login")]
     Auth {
         /// Audible marketplace country code (us, uk, de, fr, ca, it, au, in, jp, es, br).
         #[arg(long, default_value = "us")]
@@ -64,6 +80,12 @@ enum Commands {
         /// Encrypt the saved auth file with a password (AES-256-CBC, audible-cli compatible).
         #[arg(long, default_value_t = false)]
         encrypt: bool,
+        /// Encryption format when --encrypt is set ('json' or 'bytes').
+        #[arg(long, value_enum, default_value_t = EncryptFormat::Json)]
+        format: EncryptFormat,
+        /// Optional encryption password (otherwise prompted interactively if --encrypt is set).
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
     },
     /// Inspect configured Audible profiles and optionally verify live API access.
     Doctor {
@@ -73,8 +95,12 @@ enum Commands {
         /// Perform a live signed API call to verify credentials.
         #[arg(long, default_value_t = false)]
         verify_api: bool,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
     },
-    /// Deregister this Audible device from Amazon.
+    /// Deregister this Audible device from Amazon (and optionally purge local credentials).
+    #[command(visible_alias = "logout")]
     Deregister {
         /// Profile name to deregister.
         #[arg(long)]
@@ -82,7 +108,55 @@ enum Commands {
         /// Deregister all existing Audible devices on this account.
         #[arg(long, default_value_t = false)]
         all: bool,
+        /// Also delete the local auth file and remove the profile from config.toml after deregistering.
+        #[arg(long, default_value_t = false)]
+        purge: bool,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
     },
+    /// Encrypt an existing Audible auth file (plaintext -> json or bytes encrypted).
+    Encrypt {
+        /// Path to the existing auth file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional output path (defaults to overwriting input in place).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Target encryption format ('json' or 'bytes').
+        #[arg(long, value_enum, default_value_t = EncryptFormat::Json)]
+        format: EncryptFormat,
+        /// Encryption password (if omitted, prompted interactively).
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+        /// Existing decryption password if the input file is already encrypted.
+        #[arg(long)]
+        input_password: Option<String>,
+    },
+    /// Decrypt an encrypted Audible auth file (json or bytes -> plaintext JSON).
+    Decrypt {
+        /// Path to the encrypted auth file.
+        #[arg(long)]
+        input: PathBuf,
+        /// Optional output path (defaults to overwriting input in place).
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Decryption password (if omitted, prompted interactively).
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+}
+
+fn prompt_password(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    let mut pwd = String::new();
+    io::stdin().read_line(&mut pwd)?;
+    let trimmed = pwd.trim().to_string();
+    if trimmed.is_empty() {
+        anyhow::bail!("Password cannot be empty");
+    }
+    Ok(trimmed)
 }
 
 #[tokio::main]
@@ -95,49 +169,93 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let default_lazy = std::env::var("AUDIBLE_MCP_LAZY")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let default_bearer = std::env::var("AUDIBLE_MCP_AUTH_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty());
+
     match cli.command.unwrap_or(Commands::Serve {
         transport: Transport::Stdio,
         host: "127.0.0.1".into(),
         port: 8000,
+        lazy: default_lazy,
+        bearer_token: default_bearer,
     }) {
         Commands::Serve {
             transport,
             host,
             port,
-        } => run_serve(transport, &host, port).await,
+            lazy,
+            bearer_token,
+        } => run_serve(transport, &host, port, lazy, bearer_token).await,
         Commands::Auth {
             locale,
             profile,
             with_username,
             output,
             encrypt,
-        } => run_auth(&locale, &profile, with_username, output, encrypt).await,
+            format,
+            password,
+        } => {
+            run_auth(
+                &locale,
+                &profile,
+                with_username,
+                output,
+                encrypt,
+                format,
+                password,
+            )
+            .await
+        }
         Commands::Doctor {
             profile,
             verify_api,
-        } => run_doctor(profile.as_deref(), verify_api).await,
-        Commands::Deregister { profile, all } => run_deregister(profile.as_deref(), all).await,
+            password,
+        } => run_doctor(profile.as_deref(), verify_api, password.as_deref()).await,
+        Commands::Deregister {
+            profile,
+            all,
+            purge,
+            password,
+        } => run_deregister(profile.as_deref(), all, purge, password.as_deref()).await,
+        Commands::Encrypt {
+            input,
+            output,
+            format,
+            password,
+            input_password,
+        } => run_encrypt(input, output, format, password, input_password),
+        Commands::Decrypt {
+            input,
+            output,
+            password,
+        } => run_decrypt(input, output, password),
     }
 }
 
-async fn run_serve(transport: Transport, host: &str, port: u16) -> Result<()> {
+async fn run_serve(
+    transport: Transport,
+    host: &str,
+    port: u16,
+    lazy: bool,
+    bearer_token: Option<String>,
+) -> Result<()> {
+    let server = AudibleMcpServer::new().with_lazy(lazy);
     match transport {
         Transport::Stdio => {
-            let service = AudibleMcpServer::new()
-                .serve(rmcp::transport::stdio())
-                .await?;
+            let service = server.serve(rmcp::transport::stdio()).await?;
             service.waiting().await?;
         }
         Transport::StreamableHttp => {
             let addr = format!("{host}:{port}");
-            let service = StreamableHttpService::new(
-                || Ok(AudibleMcpServer::new()),
-                LocalSessionManager::default().into(),
-                StreamableHttpServerConfig::default(),
-            );
-            let router = axum::Router::new().nest_service("/mcp", service);
+            let router = build_http_router(server, bearer_token);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
-            eprintln!("audible-mcp streamable-http listening on http://{addr}/mcp");
+            eprintln!(
+                "audible-mcp streamable-http listening on http://{addr}/mcp (health: http://{addr}/health, lazy={lazy})"
+            );
             axum::serve(listener, router).await?;
         }
     }
@@ -150,6 +268,8 @@ async fn run_auth(
     with_username: bool,
     output: Option<PathBuf>,
     encrypt: bool,
+    format: EncryptFormat,
+    password: Option<String>,
 ) -> Result<()> {
     let locale = Locale::from_country_code(locale_code)?;
     let session = build_oauth_session(locale.clone(), None, with_username)?;
@@ -175,40 +295,45 @@ async fn run_auth(
     let http = reqwest::Client::new();
     let authenticator = register_device(&http, &session, &auth_code).await?;
 
-    let password = if encrypt {
-        eprint!("Encryption password for auth file: ");
-        io::stderr().flush()?;
-        let mut pwd = String::new();
-        io::stdin().read_line(&mut pwd)?;
-        let trimmed = pwd.trim().to_string();
-        if trimmed.is_empty() {
-            anyhow::bail!("Encryption password cannot be empty");
-        }
-        Some(trimmed)
+    let (target_format, resolved_pwd) = if encrypt {
+        let pwd = match password.filter(|s| !s.is_empty()) {
+            Some(p) => p,
+            None => prompt_password("Encryption password for auth file: ")?,
+        };
+        let fmt = match format {
+            EncryptFormat::Json => AuthFileFormat::JsonEncrypted,
+            EncryptFormat::Bytes => AuthFileFormat::BytesEncrypted,
+        };
+        (fmt, Some(pwd))
     } else {
-        None
+        (AuthFileFormat::Plaintext, None)
     };
 
     let cfg_dir = default_config_dir();
     let auth_path = output.unwrap_or_else(|| cfg_dir.join(format!("{profile}.json")));
-    authenticator.save_to_file(&auth_path, password.as_deref())?;
+    authenticator.save_to_file_with_format(&auth_path, target_format, resolved_pwd.as_deref())?;
     let cfg_path =
         save_profile_to_config(&cfg_dir, profile, &auth_path, &locale.country_code, true)?;
 
-    eprintln!("\nSaved credentials to: {}", auth_path.display());
+    eprintln!(
+        "\nSaved credentials to: {} (format: {:?})",
+        auth_path.display(),
+        target_format
+    );
     eprintln!("Updated profile '{profile}' in: {}", cfg_path.display());
     eprintln!("Verify anytime with: audible-mcp doctor --verify-api");
     Ok(())
 }
 
-async fn run_doctor(profile: Option<&str>, verify_api: bool) -> Result<()> {
+async fn run_doctor(profile: Option<&str>, verify_api: bool, password: Option<&str>) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&list_profiles_info())?);
-    match load_authenticator(profile, None) {
+    match load_authenticator(profile, password) {
         Ok((auth, resolved)) => {
             eprintln!(
-                "Auth loaded OK: source={} locale={} file={}",
+                "Auth loaded OK: source={} locale={} format={:?} file={}",
                 resolved.source,
                 auth.locale.country_code,
+                auth.file_format,
                 resolved.auth_file.display()
             );
             if verify_api {
@@ -229,14 +354,79 @@ async fn run_doctor(profile: Option<&str>, verify_api: bool) -> Result<()> {
     }
 }
 
-async fn run_deregister(profile: Option<&str>, all: bool) -> Result<()> {
-    let (mut auth, resolved) = load_authenticator(profile, None)?;
+async fn run_deregister(
+    profile: Option<&str>,
+    all: bool,
+    purge: bool,
+    password: Option<&str>,
+) -> Result<()> {
+    let (mut auth, resolved) = load_authenticator(profile, password)?;
     let http = reqwest::Client::new();
     let resp = auth.deregister(&http, all).await?;
     println!("{}", serde_json::to_string_pretty(&resp)?);
     eprintln!(
-        "Device deregistered for auth file: {}",
+        "Device deregistered on Amazon for auth file: {}",
         resolved.auth_file.display()
+    );
+    if purge {
+        if resolved.auth_file.exists() {
+            std::fs::remove_file(&resolved.auth_file)?;
+            eprintln!("Deleted local auth file: {}", resolved.auth_file.display());
+        }
+        if let Some(ref prof_name) = resolved.profile {
+            let cfg_dir = default_config_dir();
+            if remove_profile_from_config(&cfg_dir, prof_name)? {
+                eprintln!("Removed profile '{prof_name}' from config.toml");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_encrypt(
+    input: PathBuf,
+    output: Option<PathBuf>,
+    format: EncryptFormat,
+    password: Option<String>,
+    input_password: Option<String>,
+) -> Result<()> {
+    let out_pwd = match password.filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => prompt_password("New encryption password: ")?,
+    };
+    let target_fmt = match format {
+        EncryptFormat::Json => AuthFileFormat::JsonEncrypted,
+        EncryptFormat::Bytes => AuthFileFormat::BytesEncrypted,
+    };
+    let (dest, from_fmt, to_fmt) = convert_auth_file(
+        &input,
+        input_password.as_deref(),
+        target_fmt,
+        Some(&out_pwd),
+        output.as_deref(),
+    )?;
+    eprintln!(
+        "Encrypted auth file written to: {} ({from_fmt:?} -> {to_fmt:?})",
+        dest.display(),
+    );
+    Ok(())
+}
+
+fn run_decrypt(input: PathBuf, output: Option<PathBuf>, password: Option<String>) -> Result<()> {
+    let in_pwd = match password.filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => prompt_password("Decryption password: ")?,
+    };
+    let (dest, from_fmt, to_fmt) = convert_auth_file(
+        &input,
+        Some(&in_pwd),
+        AuthFileFormat::Plaintext,
+        None,
+        output.as_deref(),
+    )?;
+    eprintln!(
+        "Decrypted auth file written to: {} ({from_fmt:?} -> {to_fmt:?})",
+        dest.display(),
     );
     Ok(())
 }

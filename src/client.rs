@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use reqwest::Method;
 use serde_json::{Map, Value, json};
+use tokio::sync::RwLock;
 use url::Url;
 
 use crate::auth::{Authenticator, ResolvedAuthConfig, load_authenticator};
-use crate::crypto::sign_request;
+use crate::crypto::{decrypt_adrm_voucher, extract_activation_bytes, sign_request};
 use crate::error::{AudibleError, Result};
 
 pub const LIBRARY_RESPONSE_GROUPS: &str = "contributors,media,price,product_attrs,product_desc,product_extended_attrs,product_plan_details,product_plans,rating,sample,sku,series,reviews,ws4v,origin,relationships,review_attrs,categories,badge_types,category_ladders,claim_code_url,is_downloaded,is_finished,is_returnable,listening_status,order_details,origin_asin,pdf_url,percent_complete,periodicals,provided_review";
@@ -250,11 +252,13 @@ pub struct CatalogQuery {
 #[derive(Debug, Clone)]
 pub struct AudibleClient {
     http: reqwest::Client,
-    auth: Authenticator,
+    auth: Arc<RwLock<Authenticator>>,
     resolved_source: String,
     resolved_profile: Option<String>,
     api_base_url: String,
     sidecar_url: String,
+    auth_base_url: Option<String>,
+    website_base_url: Option<String>,
 }
 
 impl AudibleClient {
@@ -268,13 +272,15 @@ impl AudibleClient {
         let api_base_url = auth.locale.api_base_url();
         Ok(Self {
             http,
-            auth,
+            auth: Arc::new(RwLock::new(auth)),
             resolved_source: resolved
                 .map(|r| r.source.clone())
                 .unwrap_or_else(|| "direct".into()),
             resolved_profile: resolved.and_then(|r| r.profile.clone()),
             api_base_url,
             sidecar_url: SIDECAR_URL.to_string(),
+            auth_base_url: None,
+            website_base_url: None,
         })
     }
 
@@ -289,8 +295,18 @@ impl AudibleClient {
         self
     }
 
-    pub fn authenticator(&self) -> &Authenticator {
-        &self.auth
+    pub fn with_extra_base_urls(
+        mut self,
+        auth_base_url: Option<String>,
+        website_base_url: Option<String>,
+    ) -> Self {
+        self.auth_base_url = auth_base_url.map(|s| s.trim_end_matches('/').to_string());
+        self.website_base_url = website_base_url.map(|s| s.trim_end_matches('/').to_string());
+        self
+    }
+
+    pub async fn authenticator_snapshot(&self) -> Authenticator {
+        self.auth.read().await.clone()
     }
 
     fn build_url(&self, path: &str, params: &[(String, String)]) -> Result<Url> {
@@ -333,13 +349,16 @@ impl AudibleClient {
             None => String::new(),
         };
 
-        let sig = sign_request(
-            method.as_str(),
-            &path_and_query,
-            &body_str,
-            &self.auth.data.adp_token,
-            &self.auth.private_key,
-        )?;
+        let sig = {
+            let auth = self.auth.read().await;
+            sign_request(
+                method.as_str(),
+                &path_and_query,
+                &body_str,
+                &auth.data.adp_token,
+                &auth.private_key,
+            )?
+        };
 
         let mut req = self
             .http
@@ -1237,7 +1256,544 @@ impl AudibleClient {
     }
 
     // ------------------------------------------------------------------
-    // Account & Raw Escape Hatch
+    // Library / Plus / Content / DRM
+    // ------------------------------------------------------------------
+
+    /// Add an audiobook or Plus/AYCL title to the user's Audible library.
+    pub async fn add_to_library(&self, asin: &str, is_aycl: bool) -> Result<Value> {
+        let body = json!({ "asin": asin });
+        let method = if is_aycl { Method::PUT } else { Method::POST };
+        let resp = self
+            .signed_request(method, "library/item", &[], Some(&body), &[])
+            .await?;
+        Ok(json!({
+            "asin": asin,
+            "is_aycl": is_aycl,
+            "added": true,
+            "response": resp,
+        }))
+    }
+
+    /// Remove a Plus/AYCL or removable title from the user's Audible library.
+    pub async fn remove_from_library(&self, asin: &str) -> Result<Value> {
+        let resp = self
+            .signed_request(Method::DELETE, &format!("library/{asin}"), &[], None, &[])
+            .await?;
+        Ok(json!({
+            "asin": asin,
+            "removed": true,
+            "response": resp,
+        }))
+    }
+
+    /// List episodes for a podcast series by parent ASIN (checks library first, falls back to catalog).
+    pub async fn get_podcast_episodes(&self, parent_asin: &str, limit: usize) -> Result<Value> {
+        let num_results = limit.clamp(1, 1000);
+        let lib_params = vec![
+            ("parent_asin".into(), parent_asin.to_string()),
+            ("num_results".into(), num_results.to_string()),
+            ("response_groups".into(), LIBRARY_RESPONSE_GROUPS.into()),
+        ];
+        let lib_items = match self
+            .signed_request(Method::GET, "library", &lib_params, None, &[])
+            .await
+        {
+            Ok(resp) => resp
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let (source, raw_items) = if !lib_items.is_empty() {
+            ("library", lib_items)
+        } else {
+            let cat_params = vec![
+                ("parent_asin".into(), parent_asin.to_string()),
+                ("num_results".into(), num_results.min(50).to_string()),
+                ("response_groups".into(), CATALOG_RESPONSE_GROUPS.into()),
+            ];
+            let resp = self
+                .signed_request(Method::GET, "catalog/products", &cat_params, None, &[])
+                .await?;
+            let items = resp
+                .get("products")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            ("catalog", items)
+        };
+
+        let formatted: Vec<Value> = raw_items
+            .iter()
+            .map(|item| format_book(item, false, None))
+            .collect();
+        Ok(json!({
+            "parent_asin": parent_asin,
+            "source": source,
+            "returned": formatted.len(),
+            "episodes": formatted,
+        }))
+    }
+
+    /// Retrieve companion PDF / supplementary material URLs for an Audible book.
+    pub async fn get_companion_pdf(&self, asin: &str) -> Result<Value> {
+        let params = vec![(
+            "response_groups".into(),
+            "media,product_attrs,product_desc,relationships,pdf_url".into(),
+        )];
+        let resp = self
+            .signed_request(Method::GET, &format!("library/{asin}"), &params, None, &[])
+            .await?;
+        let item = resp.get("item").unwrap_or(&resp);
+        let pdf_url = item.get("pdf_url").and_then(|v| v.as_str());
+        let mut companion_urls: Vec<String> = Vec::new();
+        if let Some(u) = pdf_url
+            && !u.is_empty()
+        {
+            companion_urls.push(u.to_string());
+        }
+        if let Some(rels) = item.get("relationships").and_then(|v| v.as_array()) {
+            for rel in rels {
+                if let Some(u) = rel.get("url").and_then(|v| v.as_str())
+                    && !u.is_empty()
+                    && !companion_urls.iter().any(|existing| existing == u)
+                {
+                    companion_urls.push(u.to_string());
+                }
+            }
+        }
+        Ok(json!({
+            "asin": asin,
+            "title": item.get("title"),
+            "has_pdf": !companion_urls.is_empty(),
+            "pdf_url": pdf_url,
+            "companion_urls": companion_urls,
+        }))
+    }
+
+    /// Request a content download/playback license (`POST /1.0/content/{asin}/licenserequest`).
+    /// When `decrypt_voucher` is true and an ADRM `license_response` is returned, automatically
+    /// decrypts the AES-128-CBC voucher using the registered device & customer credentials.
+    pub async fn get_content_license(
+        &self,
+        asin: &str,
+        quality: &str,
+        drm_type: &str,
+        decrypt_voucher: bool,
+    ) -> Result<Value> {
+        let normalized_drm = match drm_type.to_ascii_lowercase().as_str() {
+            "adrm" | "aaxc" => "Adrm",
+            "mpeg" | "aax" => "Mpeg",
+            other => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported drm_type '{other}'. Expected 'Adrm' or 'Mpeg'"
+                )));
+            }
+        };
+        let normalized_quality = match quality.to_ascii_lowercase().as_str() {
+            "high" => "High",
+            "normal" | "low" => "Normal",
+            other => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported quality '{other}'. Expected 'High' or 'Normal'"
+                )));
+            }
+        };
+
+        let body = json!({
+            "drm_type": normalized_drm,
+            "consumption_type": "Download",
+            "quality": normalized_quality,
+            "response_groups": "last_position_heard,pdf_url,content_reference,chapter_info",
+            "supported_drm_types": ["Mpeg", "Adrm"],
+            "spatial": false,
+        });
+
+        let resp = self
+            .signed_request(
+                Method::POST,
+                &format!("content/{asin}/licenserequest"),
+                &[],
+                Some(&body),
+                &[],
+            )
+            .await?;
+
+        let mut out = json!({
+            "asin": asin,
+            "drm_type": normalized_drm,
+            "quality": normalized_quality,
+            "license": resp,
+        });
+
+        if decrypt_voucher
+            && normalized_drm == "Adrm"
+            && let Some(voucher_b64) = resp
+                .pointer("/content_license/license_response")
+                .and_then(|v| v.as_str())
+        {
+            let auth = self.auth.read().await;
+            let device_type = auth
+                .data
+                .device_info
+                .as_ref()
+                .and_then(|d| d.get("device_type"))
+                .and_then(|v| v.as_str());
+            let device_serial = auth
+                .data
+                .device_info
+                .as_ref()
+                .and_then(|d| d.get("device_serial_number"))
+                .and_then(|v| v.as_str());
+            let customer_id = auth
+                .data
+                .customer_info
+                .as_ref()
+                .and_then(|c| c.get("user_id"))
+                .and_then(|v| v.as_str());
+
+            match (device_type, device_serial, customer_id) {
+                (Some(dt), Some(ds), Some(cid)) => {
+                    match decrypt_adrm_voucher(voucher_b64, dt, ds, cid, asin) {
+                        Ok(voucher) => {
+                            out["decrypted_voucher"] = voucher;
+                        }
+                        Err(e) => {
+                            out["voucher_decrypt_error"] = Value::String(e.to_string());
+                        }
+                    }
+                }
+                _ => {
+                    out["voucher_decrypt_error"] = Value::String(
+                        "Missing device_info (device_type, device_serial_number) or customer_info (user_id) in auth data".into(),
+                    );
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Retrieve the 8-character hex activation bytes for decrypting legacy `.aax` audiobooks.
+    /// Returns cached bytes unless `force_refresh` is true.
+    pub async fn get_activation_bytes(&self, force_refresh: bool, persist: bool) -> Result<Value> {
+        if !force_refresh {
+            let auth = self.auth.read().await;
+            if let Some(cached) = &auth.data.activation_bytes
+                && !cached.is_empty()
+            {
+                return Ok(json!({
+                    "activation_bytes": cached,
+                    "cached": true,
+                    "persisted": false,
+                }));
+            }
+        }
+
+        let (url, adp_token, private_key, cookie_header) = {
+            let auth = self.auth.read().await;
+            let base = self
+                .website_base_url
+                .clone()
+                .unwrap_or_else(|| format!("https://www.audible.{}", auth.locale.domain));
+            let url_str = format!(
+                "{base}/license/token?action=register&player_manuf=Audible,iPhone&player_model=iPhone"
+            );
+            let url = Url::parse(&url_str)?;
+            let cookies = auth
+                .data
+                .website_cookies
+                .as_ref()
+                .filter(|m| !m.is_empty())
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+            (
+                url,
+                auth.data.adp_token.clone(),
+                auth.private_key.clone(),
+                cookies,
+            )
+        };
+
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        let sig = sign_request("GET", &path_and_query, "", &adp_token, &private_key)?;
+
+        let mut req = self
+            .http
+            .get(url)
+            .header("x-adp-token", &sig.x_adp_token)
+            .header("x-adp-alg", &sig.x_adp_alg)
+            .header("x-adp-signature", &sig.x_adp_signature);
+        if let Some(cookie) = cookie_header {
+            req = req.header("Cookie", cookie);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+        if !status.is_success() {
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            });
+        }
+
+        let activation_bytes = extract_activation_bytes(&bytes)?;
+        let persisted = {
+            let mut auth = self.auth.write().await;
+            auth.data.activation_bytes = Some(activation_bytes.clone());
+            if persist {
+                let env_pwd = std::env::var("AUDIBLE_AUTH_PASSWORD")
+                    .ok()
+                    .filter(|s| !s.is_empty());
+                auth.persist_if_possible(env_pwd.as_deref())
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        };
+
+        Ok(json!({
+            "activation_bytes": activation_bytes,
+            "cached": false,
+            "persisted": persisted,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Additional Catalog & Discovery
+    // ------------------------------------------------------------------
+
+    /// Fetch detailed catalog metadata for a single product ASIN (including relationships & series).
+    pub async fn get_catalog_product(&self, asin: &str) -> Result<Value> {
+        let params = vec![("response_groups".into(), CATALOG_RESPONSE_GROUPS.into())];
+        let resp = self
+            .signed_request(
+                Method::GET,
+                &format!("catalog/products/{asin}"),
+                &params,
+                None,
+                &[],
+            )
+            .await?;
+        let product = resp.get("product").unwrap_or(&resp);
+        Ok(format_book(product, true, None))
+    }
+
+    /// Fetch a series product and all its child books sorted by sequence number.
+    pub async fn get_series_books(&self, series_asin: &str, limit: usize) -> Result<Value> {
+        let params = vec![("response_groups".into(), CATALOG_RESPONSE_GROUPS.into())];
+        let resp = self
+            .signed_request(
+                Method::GET,
+                &format!("catalog/products/{series_asin}"),
+                &params,
+                None,
+                &[],
+            )
+            .await?;
+        let series_product = resp.get("product").unwrap_or(&resp);
+        let series_title = series_product
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        let mut child_entries: Vec<(String, Option<String>)> = Vec::new();
+        if let Some(rels) = series_product
+            .get("relationships")
+            .and_then(|v| v.as_array())
+        {
+            for rel in rels {
+                let rel_type = rel
+                    .get("relationship_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let rel_to = rel
+                    .get("relationship_to_product")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if (rel_type == "series" || rel_to == "child")
+                    && let Some(asin) = rel.get("asin").and_then(|v| v.as_str())
+                {
+                    let seq = rel
+                        .get("sequence")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| rel.get("sort").and_then(|v| v.as_str()))
+                        .map(String::from);
+                    child_entries.push((asin.to_string(), seq));
+                }
+            }
+        }
+
+        let mut books: Vec<Value> = Vec::new();
+        let cap = limit.clamp(1, 50);
+        if !child_entries.is_empty() {
+            let asins: Vec<String> = child_entries
+                .iter()
+                .take(cap)
+                .map(|(a, _)| a.clone())
+                .collect();
+            let batch_params = vec![
+                ("asins".into(), asins.join(",")),
+                ("response_groups".into(), CATALOG_RESPONSE_GROUPS.into()),
+            ];
+            let batch_resp = self
+                .signed_request(Method::GET, "catalog/products", &batch_params, None, &[])
+                .await?;
+            let products = batch_resp
+                .get("products")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let seq_map: HashMap<String, Option<String>> = child_entries.into_iter().collect();
+            for p in &products {
+                let mut formatted = format_book(p, false, None);
+                if let Some(asin) = p.get("asin").and_then(|v| v.as_str())
+                    && let Some(Some(seq)) = seq_map.get(asin)
+                    && let Some(obj) = formatted.as_object_mut()
+                {
+                    obj.insert("series_sequence".into(), Value::String(seq.clone()));
+                }
+                books.push(formatted);
+            }
+        } else {
+            let fallback_params = vec![
+                ("parent_asin".into(), series_asin.to_string()),
+                ("num_results".into(), cap.to_string()),
+                ("response_groups".into(), CATALOG_RESPONSE_GROUPS.into()),
+            ];
+            if let Ok(fallback_resp) = self
+                .signed_request(Method::GET, "catalog/products", &fallback_params, None, &[])
+                .await
+                && let Some(products) = fallback_resp.get("products").and_then(|v| v.as_array())
+            {
+                books = products
+                    .iter()
+                    .map(|p| format_book(p, false, None))
+                    .collect();
+            }
+        }
+
+        books.sort_by(|a, b| {
+            let parse_seq = |v: &Value| -> f64 {
+                v.get("series_sequence")
+                    .and_then(|s| s.as_str())
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| {
+                        v.pointer("/series/0/sequence")
+                            .and_then(|s| s.as_str())
+                            .and_then(|s| s.parse::<f64>().ok())
+                    })
+                    .unwrap_or(f64::MAX)
+            };
+            parse_seq(a)
+                .partial_cmp(&parse_seq(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        Ok(json!({
+            "series_asin": series_asin,
+            "series_title": series_title,
+            "returned": books.len(),
+            "books": books,
+        }))
+    }
+
+    /// Browse Audible bestsellers (optionally filtered by category ID).
+    pub async fn get_bestsellers(
+        &self,
+        category_id: Option<&str>,
+        num_results: usize,
+        page: usize,
+    ) -> Result<Value> {
+        self.search_catalog(&CatalogQuery {
+            category_id: category_id.map(String::from),
+            sort_by: "BestSellers".into(),
+            num_results,
+            page,
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Browse Audible new releases (optionally filtered by category ID).
+    pub async fn get_new_releases(
+        &self,
+        category_id: Option<&str>,
+        num_results: usize,
+        page: usize,
+    ) -> Result<Value> {
+        self.search_catalog(&CatalogQuery {
+            category_id: category_id.map(String::from),
+            sort_by: "PubDate".into(),
+            num_results,
+            page,
+            ..Default::default()
+        })
+        .await
+    }
+
+    // ------------------------------------------------------------------
+    // Collection Update / Delete
+    // ------------------------------------------------------------------
+
+    pub async fn update_collection(
+        &self,
+        collection_id: &str,
+        name: Option<&str>,
+        description: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = Map::new();
+        if let Some(n) = name {
+            body.insert("name".into(), Value::String(n.to_string()));
+        }
+        if let Some(d) = description {
+            body.insert("description".into(), Value::String(d.to_string()));
+        }
+        if body.is_empty() {
+            return Err(AudibleError::InvalidInput(
+                "At least one of 'name' or 'description' must be provided to update a collection"
+                    .into(),
+            ));
+        }
+        self.signed_request(
+            Method::PUT,
+            &format!("collections/{collection_id}"),
+            &[],
+            Some(&Value::Object(body)),
+            &[],
+        )
+        .await
+    }
+
+    pub async fn delete_collection(&self, collection_id: &str) -> Result<Value> {
+        let resp = self
+            .signed_request(
+                Method::DELETE,
+                &format!("collections/{collection_id}"),
+                &[],
+                None,
+                &[],
+            )
+            .await?;
+        Ok(json!({
+            "collection_id": collection_id,
+            "deleted": true,
+            "response": resp,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Account, Credits, Orders, Membership, Profile & Auth Refresh
     // ------------------------------------------------------------------
 
     pub async fn get_account_info(&self) -> Result<Value> {
@@ -1249,12 +1805,157 @@ impl AudibleClient {
         let info = self
             .signed_request(Method::GET, "account/information", &params, None, &[])
             .await?;
+        let auth = self.auth.read().await;
         Ok(json!({
             "auth_source": self.resolved_source,
             "profile": self.resolved_profile,
-            "locale": self.auth.locale.country_code,
-            "domain": self.auth.locale.domain,
+            "locale": auth.locale.country_code,
+            "domain": auth.locale.domain,
             "account": info,
+        }))
+    }
+
+    /// Get available Audible credit balance and subscription credit details.
+    pub async fn get_credits(&self) -> Result<Value> {
+        let params = vec![(
+            "response_groups".into(),
+            "subscription_details,subscription_details_rod,plan_details".into(),
+        )];
+        let (credits_res, account_res) = tokio::join!(
+            self.signed_request(Method::GET, "account/credits", &[], None, &[]),
+            self.signed_request(Method::GET, "account/information", &params, None, &[]),
+        );
+        Ok(json!({
+            "credits": match credits_res {
+                Ok(v) => v,
+                Err(e) => json!({ "error": e.to_string() }),
+            },
+            "subscription_details": match account_res {
+                Ok(v) => v,
+                Err(e) => json!({ "error": e.to_string() }),
+            },
+        }))
+    }
+
+    /// Get recent Audible customer orders / purchase history.
+    pub async fn get_orders(&self, limit: usize) -> Result<Value> {
+        let params = vec![("num_results".into(), limit.clamp(1, 100).to_string())];
+        self.signed_request(Method::GET, "customer/orders", &params, None, &[])
+            .await
+    }
+
+    /// Get Audible membership status, plan details, renewal and delphi status.
+    pub async fn get_membership_info(&self) -> Result<Value> {
+        let params = vec![(
+            "response_groups".into(),
+            "customer_segment,delphi_status,directed_ids,migration_details,subscription_details,subscription_details_rod,plan_details,membership_status".into(),
+        )];
+        let info = self
+            .signed_request(Method::GET, "account/information", &params, None, &[])
+            .await?;
+        let auth = self.auth.read().await;
+        Ok(json!({
+            "locale": auth.locale.country_code,
+            "domain": auth.locale.domain,
+            "membership": info,
+        }))
+    }
+
+    /// Fetch the Amazon/Audible OAuth user profile (`GET https://api.amazon.{domain}/user/profile`),
+    /// automatically refreshing the OAuth access token if expired.
+    pub async fn get_user_profile(&self) -> Result<Value> {
+        let (access_token, url) = {
+            let mut auth = self.auth.write().await;
+            if (auth.is_access_token_expired() || auth.data.access_token.is_none())
+                && self.auth_base_url.is_none()
+            {
+                auth.refresh_access_token(&self.http).await?;
+            }
+            let token = auth
+                .data
+                .access_token
+                .clone()
+                .ok_or_else(|| AudibleError::Auth("No OAuth access_token available".into()))?;
+            let base = self
+                .auth_base_url
+                .clone()
+                .unwrap_or_else(|| auth.locale.auth_api_base_url(auth.data.with_username));
+            (token, format!("{base}/user/profile"))
+        };
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Refresh the OAuth access token using the stored refresh token, optionally persisting to disk.
+    pub async fn refresh_auth_tokens(&self, persist: bool) -> Result<Value> {
+        let mut auth = self.auth.write().await;
+        if let Some(base) = &self.auth_base_url {
+            let refresh_token = auth.data.refresh_token.clone().ok_or_else(|| {
+                AudibleError::Auth("No refresh_token present in auth data".into())
+            })?;
+            let url = format!("{base}/auth/token");
+            let form = [
+                ("app_name", "Audible"),
+                ("app_version", crate::auth::APP_VERSION),
+                ("source_token", refresh_token.as_str()),
+                ("requested_token_type", "access_token"),
+                ("source_token_type", "refresh_token"),
+            ];
+            let resp = self.http.post(&url).form(&form).send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(AudibleError::ApiStatus {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            let body: Value = serde_json::from_str(&text)?;
+            let access_token = body["access_token"]
+                .as_str()
+                .ok_or_else(|| {
+                    AudibleError::Auth("Missing access_token in refresh response".into())
+                })?
+                .to_string();
+            let expires_in = body["expires_in"]
+                .as_i64()
+                .or_else(|| body["expires_in"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(3600);
+            let expires = (Utc::now() + chrono::Duration::seconds(expires_in)).timestamp() as f64;
+            auth.data.access_token = Some(access_token);
+            auth.data.expires = Some(expires);
+        } else {
+            auth.refresh_access_token(&self.http).await?;
+        }
+
+        let persisted = if persist {
+            let env_pwd = std::env::var("AUDIBLE_AUTH_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty());
+            auth.persist_if_possible(env_pwd.as_deref())?
+        } else {
+            false
+        };
+
+        Ok(json!({
+            "refreshed": true,
+            "expires": auth.data.expires,
+            "persisted": persisted,
         }))
     }
 

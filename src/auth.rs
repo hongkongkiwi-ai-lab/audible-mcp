@@ -12,7 +12,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::crypto::{
-    EncryptedAuthEnvelope, decrypt_auth_json, encrypt_auth_json, load_rsa_private_key,
+    AuthFileFormat, EncryptedAuthEnvelope, decrypt_auth_bytes, decrypt_auth_json,
+    detect_auth_file_format, encrypt_auth_bytes, encrypt_auth_json, load_rsa_private_key,
 };
 use crate::error::{AudibleError, Result};
 use crate::locale::Locale;
@@ -56,6 +57,7 @@ pub struct Authenticator {
     pub locale: Locale,
     pub private_key: RsaPrivateKey,
     pub source_path: Option<PathBuf>,
+    pub file_format: AuthFileFormat,
 }
 
 impl Authenticator {
@@ -70,57 +72,120 @@ impl Authenticator {
             locale,
             private_key,
             source_path: None,
+            file_format: AuthFileFormat::Plaintext,
         })
     }
 
+    /// Load an Audible auth file in any supported format:
+    /// - plaintext JSON
+    /// - `audible-cli` JSON-encrypted envelope (`ciphertext`/`salt`/`iv`)
+    /// - `audible` raw binary encrypted bytes (`[16B salt][16B iv][AES-256-CBC]`)
     pub fn from_file(
         path: &Path,
         password: Option<&str>,
         locale_override: Option<&str>,
     ) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)?;
-        let json_val: Value = serde_json::from_str(&raw)?;
+        let raw = std::fs::read(path)?;
+        let format = detect_auth_file_format(&raw)?;
 
-        let data: AuthData = if json_val.get("ciphertext").is_some()
-            && json_val.get("salt").is_some()
-            && json_val.get("iv").is_some()
-        {
-            let pwd = password.ok_or_else(|| {
-                AudibleError::Auth(format!(
-                    "Auth file '{}' is encrypted. Set AUDIBLE_AUTH_PASSWORD or re-authenticate without encryption via `audible-mcp auth`.",
-                    path.display()
-                ))
-            })?;
-            let envelope: EncryptedAuthEnvelope = serde_json::from_value(json_val)?;
-            let decrypted = decrypt_auth_json(&envelope, pwd)?;
-            serde_json::from_str(&decrypted)?
-        } else {
-            serde_json::from_value(json_val)?
+        let data: AuthData = match format {
+            AuthFileFormat::Plaintext => serde_json::from_slice(&raw)?,
+            AuthFileFormat::JsonEncrypted => {
+                let pwd = password.ok_or_else(|| {
+                    AudibleError::Auth(format!(
+                        "Auth file '{}' is JSON-encrypted. Set AUDIBLE_AUTH_PASSWORD, pass --password, or decrypt via `audible-mcp decrypt`.",
+                        path.display()
+                    ))
+                })?;
+                let envelope: EncryptedAuthEnvelope = serde_json::from_slice(&raw)?;
+                let decrypted = decrypt_auth_json(&envelope, pwd)?;
+                serde_json::from_str(&decrypted)?
+            }
+            AuthFileFormat::BytesEncrypted => {
+                let pwd = password.ok_or_else(|| {
+                    AudibleError::Auth(format!(
+                        "Auth file '{}' is bytes-encrypted. Set AUDIBLE_AUTH_PASSWORD, pass --password, or decrypt via `audible-mcp decrypt`.",
+                        path.display()
+                    ))
+                })?;
+                let decrypted = decrypt_auth_bytes(&raw, pwd)?;
+                serde_json::from_str(&decrypted)?
+            }
         };
 
         let mut auth = Self::from_auth_data(data, locale_override)?;
         auth.source_path = Some(path.to_path_buf());
+        auth.file_format = format;
         Ok(auth)
     }
 
     pub fn save_to_file(&self, path: &Path, password: Option<&str>) -> Result<()> {
+        let format = if password.is_some() {
+            AuthFileFormat::JsonEncrypted
+        } else {
+            AuthFileFormat::Plaintext
+        };
+        self.save_to_file_with_format(path, format, password)
+    }
+
+    pub fn save_to_file_with_format(
+        &self,
+        path: &Path,
+        format: AuthFileFormat,
+        password: Option<&str>,
+    ) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let plaintext = serde_json::to_string_pretty(&self.data)?;
-        let output = if let Some(pwd) = password {
-            let env = encrypt_auth_json(&plaintext, pwd)?;
-            serde_json::to_string_pretty(&env)?
-        } else {
-            plaintext
+        let bytes: Vec<u8> = match format {
+            AuthFileFormat::Plaintext => plaintext.into_bytes(),
+            AuthFileFormat::JsonEncrypted => {
+                let pwd = password.ok_or_else(|| {
+                    AudibleError::Auth(
+                        "Password is required to save in json_encrypted format.".into(),
+                    )
+                })?;
+                let env = encrypt_auth_json(&plaintext, pwd)?;
+                serde_json::to_string_pretty(&env)?.into_bytes()
+            }
+            AuthFileFormat::BytesEncrypted => {
+                let pwd = password.ok_or_else(|| {
+                    AudibleError::Auth(
+                        "Password is required to save in bytes_encrypted format.".into(),
+                    )
+                })?;
+                encrypt_auth_bytes(&plaintext, pwd)?
+            }
         };
-        std::fs::write(path, output)?;
+        std::fs::write(path, bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         Ok(())
+    }
+
+    /// Persist updated tokens back to `source_path` preserving `file_format` when possible.
+    /// Returns `Ok(true)` if written, `Ok(false)` if no `source_path` or missing password for encrypted file.
+    pub fn persist_if_possible(&self, password: Option<&str>) -> Result<bool> {
+        let Some(path) = self.source_path.as_deref() else {
+            return Ok(false);
+        };
+        match self.file_format {
+            AuthFileFormat::Plaintext => {
+                self.save_to_file_with_format(path, AuthFileFormat::Plaintext, None)?;
+                Ok(true)
+            }
+            AuthFileFormat::JsonEncrypted | AuthFileFormat::BytesEncrypted => {
+                let Some(pwd) = password else {
+                    return Ok(false);
+                };
+                self.save_to_file_with_format(path, self.file_format, Some(pwd))?;
+                Ok(true)
+            }
+        }
     }
 
     pub fn is_access_token_expired(&self) -> bool {
@@ -206,7 +271,10 @@ impl Authenticator {
                 body: text,
             });
         }
-        Ok(serde_json::from_str(&text)?)
+        if text.trim().is_empty() {
+            return Ok(json!({"deregistered": true}));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})))
     }
 }
 
@@ -314,6 +382,51 @@ pub fn save_profile_to_config(
     let serialized = toml::to_string_pretty(&cfg)?;
     std::fs::write(&cfg_path, serialized)?;
     Ok(cfg_path)
+}
+
+/// Remove a profile entry from `config.toml`, updating `primary_profile` if needed.
+/// Returns `Ok(true)` if the profile existed and was removed.
+pub fn remove_profile_from_config(config_dir: &Path, profile_name: &str) -> Result<bool> {
+    let cfg_path = config_dir.join("config.toml");
+    let Some(mut cfg) = load_config_file(config_dir) else {
+        return Ok(false);
+    };
+    if cfg.profile.remove(profile_name).is_none() {
+        return Ok(false);
+    }
+    let was_primary = cfg
+        .app
+        .get("primary_profile")
+        .and_then(|v| v.as_str())
+        .is_some_and(|p| p == profile_name);
+    if was_primary {
+        if let Some(next_primary) = cfg.profile.keys().next().cloned() {
+            cfg.app.insert(
+                "primary_profile".to_string(),
+                toml::Value::String(next_primary),
+            );
+        } else {
+            cfg.app.remove("primary_profile");
+        }
+    }
+    let serialized = toml::to_string_pretty(&cfg)?;
+    std::fs::write(&cfg_path, serialized)?;
+    Ok(true)
+}
+
+/// Convert an auth file between `Plaintext`, `JsonEncrypted`, and `BytesEncrypted` formats.
+pub fn convert_auth_file(
+    input_path: &Path,
+    input_password: Option<&str>,
+    output_format: AuthFileFormat,
+    output_password: Option<&str>,
+    output_path: Option<&Path>,
+) -> Result<(PathBuf, AuthFileFormat, AuthFileFormat)> {
+    let auth = Authenticator::from_file(input_path, input_password, None)?;
+    let from_format = auth.file_format;
+    let dest = output_path.unwrap_or(input_path);
+    auth.save_to_file_with_format(dest, output_format, output_password)?;
+    Ok((dest.to_path_buf(), from_format, output_format))
 }
 
 /// Resolve which auth file and locale to use (without reading secrets).
@@ -439,12 +552,21 @@ pub fn list_profiles_info() -> Value {
             if !p.is_absolute() {
                 p = cfg_dir.join(p);
             }
+            let exists = p.is_file();
+            let file_format = if exists {
+                std::fs::read(&p)
+                    .ok()
+                    .and_then(|bytes| detect_auth_file_format(&bytes).ok())
+            } else {
+                None
+            };
             profiles.push(json!({
                 "name": name,
                 "is_primary": primary.as_deref() == Some(name.as_str()),
                 "country_code": entry.country_code,
                 "auth_file": p.to_string_lossy(),
-                "auth_file_exists": p.is_file(),
+                "auth_file_exists": exists,
+                "file_format": file_format,
             }));
         }
     }
@@ -575,7 +697,10 @@ pub fn build_oauth_session(
 
 /// Extract `openid.oa2.authorization_code` from the redirect URL copied after browser login.
 pub fn extract_authorization_code(redirect_url: &str) -> Result<String> {
-    let url = Url::parse(redirect_url.trim())?;
+    let cleaned = redirect_url
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '<' || c == '>');
+    let url = Url::parse(cleaned)?;
     for (k, v) in url.query_pairs() {
         if k == "openid.oa2.authorization_code" && !v.is_empty() {
             return Ok(v.into_owned());

@@ -2,14 +2,17 @@
 
 A **100% pure-Rust** Model Context Protocol (MCP) server and client library for [Audible](https://www.audible.com) — zero Python runtime required.
 
-Implements Audible's internal API, RSA-SHA256 ADP request signing, OAuth PKCE browser login, device registration/deregistration, and `audible-cli`-compatible AES-256-CBC auth file encryption/decryption natively in Rust using [`rmcp`](https://crates.io/crates/rmcp).
+Implements Audible's internal API, RSA-SHA256 ADP request signing, OAuth PKCE browser login, device registration/deregistration (logout), `audible-cli`-compatible AES-256-CBC auth file encryption/decryption (both `json` and `bytes` formats), legacy activation bytes extraction, and ADRM voucher decryption natively in Rust using [`rmcp`](https://crates.io/crates/rmcp).
 
 ## Features
 
-- **26 MCP Tools** covering library browsing/filtering, book metadata, chapters, FionaCDE Sidecar bookmarks/notes/clips, listening history, batched playback positions, listening time stats, achievement badges, catalog search, similar books, recommendations, reviews, categories, wishlist, collections/shelves, account info, and a raw signed API escape hatch.
+- **43 MCP Tools** covering library browsing/management, podcast episodes, companion PDFs, content licenses & ADRM voucher decryption, activation bytes, chapters, FionaCDE Sidecar bookmarks/notes/clips, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
 - **2 MCP Resources**: `audible://profiles` and `audible://library/summary`.
-- **Drop-in `audible-cli` compatibility**: reads existing `~/.audible/config.toml` profiles and both plaintext & AES-256-CBC encrypted auth JSON files, or lets you log in natively with `audible-mcp auth`.
-- **Stdio & Streamable HTTP** MCP transports.
+- **Lazy Loading Mode (`--lazy` / `AUDIBLE_MCP_LAZY=1`)**:
+  - **Lazy Client Cache**: Zero auth file I/O or network calls at server startup; clients are lazily decrypted and cached per profile on first tool call.
+  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke any of the 43 Audible tools on demand.
+- **Stdio & Streamable HTTP** transports (`--transport stdio` or `--transport http` / `streamable-http`), with `GET /health` and optional Bearer token authentication (`--bearer-token` / `AUDIBLE_MCP_AUTH_TOKEN`).
+- **Drop-in `audible-cli` compatibility**: Reads existing `~/.audible/config.toml` profiles and plaintext, `json`-encrypted, or `bytes`-encrypted auth files, plus built-in `auth`, `logout`/`deregister`, `encrypt`, `decrypt`, and `doctor` CLI subcommands.
 
 ## Installation
 
@@ -33,7 +36,11 @@ If you already use `audible-cli` (`~/.audible/config.toml`), `audible-mcp` picks
 Otherwise, sign in with the built-in pure-Rust OAuth PKCE flow:
 
 ```bash
+# Standard login
 audible-mcp auth --locale us --profile default
+
+# Login with AES-256-CBC encrypted auth file (json or bytes format)
+audible-mcp auth --locale us --profile default --encrypt --format json
 ```
 
 Verify your setup:
@@ -42,55 +49,95 @@ Verify your setup:
 audible-mcp doctor --verify-api
 ```
 
-### 2. Configure Your MCP Client
+### 2. Encrypt, Decrypt, or Logout
 
-Add to Claude Desktop, Cursor, T3 Code, or any MCP host:
+```bash
+# Encrypt an existing plaintext auth file (or re-encrypt to json/bytes format)
+audible-mcp encrypt ~/.audible/default.json --format json
+
+# Decrypt an encrypted auth file (json or bytes) back to plaintext
+audible-mcp decrypt ~/.audible/default.json
+
+# Logout / deregister this device from Amazon (and optionally purge local credentials & config.toml entry)
+audible-mcp logout --profile default --purge
+```
+
+### 3. Configure Your MCP Client (Stdio)
+
+Add to Claude Desktop, Cursor, or any MCP host:
 
 ```json
 {
   "mcpServers": {
     "audible": {
       "command": "/path/to/audible-mcp",
-      "args": ["serve"]
+      "args": ["serve", "--transport", "stdio"]
     }
   }
 }
 ```
 
-Optional environment variables:
-- `AUDIBLE_PROFILE`: Pick a specific profile from `~/.audible/config.toml` (defaults to `primary_profile`)
-- `AUDIBLE_AUTH_FILE`: Direct path to an Audible auth JSON file (bypasses `config.toml`)
-- `AUDIBLE_AUTH_PASSWORD`: Password if your auth file is AES-256-CBC encrypted
-- `AUDIBLE_LOCALE`: Override marketplace country code (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`)
-- `AUDIBLE_CONFIG_DIR`: Override config directory (default `~/.audible`)
+Enable lazy tool loading (3 meta-tools instead of 43 full schemas):
 
-### Streamable HTTP Mode
-
-```bash
-audible-mcp serve --transport streamable-http --host 127.0.0.1 --port 8000
-# MCP endpoint available at http://127.0.0.1:8000/mcp
+```json
+{
+  "mcpServers": {
+    "audible": {
+      "command": "/path/to/audible-mcp",
+      "args": ["serve", "--transport", "stdio", "--lazy"]
+    }
+  }
+}
 ```
 
-## Available MCP Tools (26)
+### 4. Streamable HTTP Mode
+
+```bash
+audible-mcp serve --transport http --host 127.0.0.1 --port 8000 --lazy
+# MCP endpoint:    http://127.0.0.1:8000/mcp
+# Health endpoint: http://127.0.0.1:8000/health
+```
+
+Optional Bearer authentication for HTTP mode:
+
+```bash
+AUDIBLE_MCP_AUTH_TOKEN=my-secret-token audible-mcp serve --transport http --port 8000
+```
+
+### Environment Variables
+
+- `AUDIBLE_PROFILE`: Pick a specific profile from `~/.audible/config.toml` (defaults to `primary_profile`)
+- `AUDIBLE_AUTH_FILE`: Direct path to an Audible auth file (bypasses `config.toml`)
+- `AUDIBLE_AUTH_PASSWORD`: Password if your auth file is AES-256-CBC encrypted (`json` or `bytes`)
+- `AUDIBLE_LOCALE`: Override marketplace country code (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`)
+- `AUDIBLE_CONFIG_DIR`: Override config directory (default `~/.audible`)
+- `AUDIBLE_MCP_LAZY`: Set to `1` / `true` to enable lazy tool-loading mode
+- `AUDIBLE_MCP_AUTH_TOKEN`: Require `Authorization: Bearer <token>` on HTTP `/mcp` requests
+
+## Available MCP Tools (43)
 
 | Category | Tools |
 |---|---|
-| **Library & Books** | `get_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `mark_book_finished`, `update_last_position` |
+| **Library, Plus & DRM** | `get_library`, `add_to_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `get_podcast_episodes`, `get_companion_pdf`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`, `update_last_position` |
 | **Listening History & Stats** | `get_listening_history`, `get_last_positions`, `get_listening_stats`, `get_badges` |
-| **Catalog & Discovery** | `search_catalog`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
+| **Catalog & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
 | **Wishlist** | `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist` |
-| **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `add_to_collection`, `remove_from_collection` |
-| **Account & Raw API** | `list_profiles`, `get_account_info`, `audible_api_request` |
+| **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection` |
+| **Account, Auth & Raw API** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
+
+When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 43 tools above.
 
 ## MCP Resources (2)
 
-- `audible://profiles` — Configured Audible profiles and auth environment status (no secrets)
+- `audible://profiles` — Configured Audible profiles, auth file formats, and environment status (no secrets)
 - `audible://library/summary` — Total, finished, in-progress, and unstarted book counts
 
 ## Development & Tests
 
 ```bash
-cargo test
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 ```
 
 ## License

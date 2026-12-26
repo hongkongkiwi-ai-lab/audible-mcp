@@ -1,15 +1,25 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::IntoResponse;
+use axum::routing::get;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::{ToolCallContext, schema_for_input};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ListResourcesResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig,
+    ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
-use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -240,6 +250,127 @@ pub struct RawApiRequestParams {
     pub profile: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddToLibraryParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// True for Audible Plus / AYCL titles (uses PUT instead of POST).
+    #[serde(default)]
+    pub is_aycl: bool,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetPodcastEpisodesParams {
+    /// Parent podcast series ASIN.
+    pub parent_asin: String,
+    /// Max episodes to return (1-1000, default 50).
+    pub limit: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetContentLicenseParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// Audio quality: 'High' or 'Normal' (default 'High').
+    pub quality: Option<String>,
+    /// DRM type: 'Adrm' (AAXC) or 'Mpeg' (AAX) (default 'Adrm').
+    pub drm_type: Option<String>,
+    /// If true and DRM is Adrm, automatically decrypt the AES-128-CBC voucher to extract key & IV (default true).
+    pub decrypt_voucher: Option<bool>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct GetActivationBytesParams {
+    /// If true, fetch fresh activation bytes from Audible instead of returning cached bytes.
+    #[serde(default)]
+    pub force_refresh: bool,
+    /// If true, persist fetched activation bytes back to the auth file on disk.
+    #[serde(default)]
+    pub persist: bool,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UpdateCollectionParams {
+    /// Audible collection ID.
+    pub collection_id: String,
+    /// New collection name.
+    pub name: Option<String>,
+    /// New collection description.
+    pub description: Option<String>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct GetOrdersParams {
+    /// Max orders to return (1-100, default 20).
+    pub limit: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RefreshAuthTokensParams {
+    /// If true, persist refreshed OAuth tokens back to the auth file on disk (default true).
+    pub persist: Option<bool>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetSeriesBooksParams {
+    /// Audible series ASIN.
+    pub series_asin: String,
+    /// Max books to return (1-50, default 50).
+    pub limit: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct BrowseChartParams {
+    /// Optional category/browse node ID.
+    pub category_id: Option<String>,
+    /// Results per page (1-50, default 20).
+    pub num_results: Option<usize>,
+    /// 0-indexed page number (default 0).
+    #[serde(default)]
+    pub page: usize,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+// --- Lazy Mode Meta-Tool Parameter Schemas ---
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SearchToolsParams {
+    /// Optional keyword to filter tool names and descriptions (case-insensitive). Omit to list all tools.
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DescribeToolParams {
+    /// Exact name of the Audible tool to inspect (e.g. 'get_library', 'get_content_license').
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CallToolMetaParams {
+    /// Exact name of the Audible tool to invoke.
+    pub name: String,
+    /// JSON object of arguments for the target tool.
+    #[serde(default)]
+    pub arguments: Option<JsonObject>,
+}
+
 // ---------------------------------------------------------------------------
 // MCP Server Handler
 // ---------------------------------------------------------------------------
@@ -249,6 +380,10 @@ pub struct AudibleMcpServer {
     tool_router: ToolRouter<Self>,
     /// Optional fixed client override (used in integration tests with wiremock).
     fixed_client: Option<Arc<AudibleClient>>,
+    /// Lazily populated cache of AudibleClient instances keyed by profile name ("" = default).
+    client_cache: Arc<RwLock<HashMap<String, Arc<AudibleClient>>>>,
+    /// When true, `tools/list` exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`).
+    lazy: bool,
 }
 
 impl Default for AudibleMcpServer {
@@ -262,6 +397,8 @@ impl AudibleMcpServer {
         Self {
             tool_router: Self::tool_router(),
             fixed_client: None,
+            client_cache: Arc::new(RwLock::new(HashMap::new())),
+            lazy: false,
         }
     }
 
@@ -269,14 +406,64 @@ impl AudibleMcpServer {
         Self {
             tool_router: Self::tool_router(),
             fixed_client: Some(Arc::new(client)),
+            client_cache: Arc::new(RwLock::new(HashMap::new())),
+            lazy: false,
         }
     }
 
-    fn resolve_client(&self, profile: Option<&str>) -> Result<AudibleClient, McpError> {
+    pub fn with_lazy(mut self, lazy: bool) -> Self {
+        self.lazy = lazy;
+        self
+    }
+
+    pub fn is_lazy(&self) -> bool {
+        self.lazy
+    }
+
+    /// Number of lazily cached `AudibleClient` instances (0 immediately after startup).
+    pub fn cached_client_count(&self) -> usize {
+        self.client_cache.read().map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn resolve_client(&self, profile: Option<&str>) -> Result<Arc<AudibleClient>, McpError> {
         if let Some(c) = &self.fixed_client {
-            return Ok((**c).clone());
+            return Ok(Arc::clone(c));
         }
-        AudibleClient::from_env_or_profile(profile).map_err(to_mcp_err)
+        let key = profile.unwrap_or("").to_string();
+        if let Ok(cache) = self.client_cache.read()
+            && let Some(cached) = cache.get(&key)
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let client = Arc::new(AudibleClient::from_env_or_profile(profile).map_err(to_mcp_err)?);
+        if let Ok(mut cache) = self.client_cache.write() {
+            cache.insert(key, Arc::clone(&client));
+        }
+        Ok(client)
+    }
+
+    fn lazy_meta_tools() -> Vec<Tool> {
+        let search_schema = schema_for_input::<SearchToolsParams>().expect("valid schema");
+        let describe_schema = schema_for_input::<DescribeToolParams>().expect("valid schema");
+        let call_schema = schema_for_input::<CallToolMetaParams>().expect("valid schema");
+
+        vec![
+            Tool::new(
+                "search_tools",
+                "Search available Audible MCP tools by keyword (or omit query to list all tool names and short descriptions).",
+                search_schema,
+            ),
+            Tool::new(
+                "describe_tool",
+                "Get the full description and JSON input schema for a specific Audible MCP tool by name.",
+                describe_schema,
+            ),
+            Tool::new(
+                "call_tool",
+                "Invoke any Audible MCP tool by name with its JSON arguments.",
+                call_schema,
+            ),
+        ]
     }
 }
 
@@ -642,6 +829,251 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
+    #[tool(description = "Update the name and/or description of an Audible collection.")]
+    async fn update_collection(
+        &self,
+        Parameters(p): Parameters<UpdateCollectionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .update_collection(
+                &p.collection_id,
+                p.name.as_deref(),
+                p.description.as_deref(),
+            )
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Delete an Audible collection (shelf) by collection ID.")]
+    async fn delete_collection(
+        &self,
+        Parameters(p): Parameters<CollectionIdParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .delete_collection(&p.collection_id)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    // --- Library Mutations, Podcasts, Companion PDF & DRM ---
+
+    #[tool(description = "Add an audiobook or Audible Plus/AYCL title to your library.")]
+    async fn add_to_library(
+        &self,
+        Parameters(p): Parameters<AddToLibraryParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .add_to_library(&p.asin, p.is_aycl)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Remove an Audible Plus/AYCL or removable title from your library.")]
+    async fn remove_from_library(
+        &self,
+        Parameters(p): Parameters<AsinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .remove_from_library(&p.asin)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "List episodes for a podcast series by parent ASIN.")]
+    async fn get_podcast_episodes(
+        &self,
+        Parameters(p): Parameters<GetPodcastEpisodesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_podcast_episodes(&p.parent_asin, p.limit.unwrap_or(50))
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Get companion PDF and supplementary material URLs for an Audible book.")]
+    async fn get_companion_pdf(
+        &self,
+        Parameters(p): Parameters<AsinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_companion_pdf(&p.asin)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Request an audiobook content license (AAXC/ADRM or AAX/MPEG) and optionally decrypt the ADRM voucher to extract key & IV."
+    )]
+    async fn get_content_license(
+        &self,
+        Parameters(p): Parameters<GetContentLicenseParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_content_license(
+                &p.asin,
+                p.quality.as_deref().unwrap_or("High"),
+                p.drm_type.as_deref().unwrap_or("Adrm"),
+                p.decrypt_voucher.unwrap_or(true),
+            )
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Retrieve the 8-character hex activation bytes for decrypting legacy .aax audiobooks."
+    )]
+    async fn get_activation_bytes(
+        &self,
+        Parameters(p): Parameters<GetActivationBytesParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_activation_bytes(p.force_refresh, p.persist)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    // --- Credits, Orders, Membership, Profile & Auth ---
+
+    #[tool(description = "Get Audible credit balance and subscription credit details.")]
+    async fn get_credits(
+        &self,
+        Parameters(p): Parameters<ProfileOnlyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client.get_credits().await.map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Get recent Audible customer orders and purchase history.")]
+    async fn get_orders(
+        &self,
+        Parameters(p): Parameters<GetOrdersParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_orders(p.limit.unwrap_or(20))
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Get Audible membership status, plan details, and renewal info.")]
+    async fn get_membership_info(
+        &self,
+        Parameters(p): Parameters<ProfileOnlyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client.get_membership_info().await.map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Get the Amazon/Audible OAuth user profile (name, email, user_id), refreshing OAuth tokens automatically if needed."
+    )]
+    async fn get_user_profile(
+        &self,
+        Parameters(p): Parameters<ProfileOnlyParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client.get_user_profile().await.map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Refresh the stored OAuth access token using the refresh token and optionally persist it to disk."
+    )]
+    async fn refresh_auth_tokens(
+        &self,
+        Parameters(p): Parameters<RefreshAuthTokensParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .refresh_auth_tokens(p.persist.unwrap_or(true))
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    // --- Additional Catalog & Series Discovery ---
+
+    #[tool(description = "Get detailed Audible store catalog metadata for a single product ASIN.")]
+    async fn get_catalog_product(
+        &self,
+        Parameters(p): Parameters<AsinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_catalog_product(&p.asin)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Fetch an Audible series and all its child books sorted by sequence number."
+    )]
+    async fn get_series_books(
+        &self,
+        Parameters(p): Parameters<GetSeriesBooksParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_series_books(&p.series_asin, p.limit.unwrap_or(50))
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Browse Audible bestsellers, optionally filtered by category ID.")]
+    async fn get_bestsellers(
+        &self,
+        Parameters(p): Parameters<BrowseChartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_bestsellers(
+                p.category_id.as_deref(),
+                p.num_results.unwrap_or(20),
+                p.page,
+            )
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Browse Audible new releases, optionally filtered by category ID.")]
+    async fn get_new_releases(
+        &self,
+        Parameters(p): Parameters<BrowseChartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_new_releases(
+                p.category_id.as_deref(),
+                p.num_results.unwrap_or(20),
+                p.page,
+            )
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
     // --- Power-user Raw API Escape Hatch ---
 
     #[tool(
@@ -665,9 +1097,13 @@ impl AudibleMcpServer {
     }
 }
 
-#[tool_handler(router = self.tool_router)]
 impl ServerHandler for AudibleMcpServer {
     fn get_info(&self) -> ServerConfig {
+        let instructions = if self.lazy {
+            "Pure-Rust Audible MCP server (lazy tool-loading mode). Use search_tools to discover Audible tools, describe_tool to inspect a tool's schema, and call_tool to invoke it."
+        } else {
+            "Pure-Rust Audible MCP server for browsing and managing an Audible account: library books, listening history, playback positions, listening stats, badges, chapters, bookmarks/notes, wishlist, collections/shelves, credits, orders, membership, DRM licenses, and catalog search."
+        };
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
@@ -678,9 +1114,111 @@ impl ServerHandler for AudibleMcpServer {
             "audible-mcp",
             env!("CARGO_PKG_VERSION"),
         ))
-        .with_instructions(
-            "Pure-Rust Audible MCP server for browsing and managing an Audible account: library books, listening history, playback positions, listening stats, badges, chapters, bookmarks/notes, wishlist, collections/shelves, and catalog search.",
-        )
+        .with_instructions(instructions)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        if self.lazy {
+            Ok(ListToolsResult::with_all_items(Self::lazy_meta_tools()))
+        } else {
+            Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+        }
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        if self.lazy
+            && let Some(meta) = Self::lazy_meta_tools().into_iter().find(|t| t.name == name)
+        {
+            return Some(meta);
+        }
+        self.tool_router.get(name).cloned()
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if self.lazy {
+            match request.name.as_ref() {
+                "search_tools" => {
+                    let params: SearchToolsParams = request
+                        .arguments
+                        .map(|obj| serde_json::from_value(Value::Object(obj)))
+                        .transpose()
+                        .map_err(|e| McpError::invalid_params(e.to_string(), None))?
+                        .unwrap_or_default();
+                    let q = params.query.as_deref().map(|s| s.to_ascii_lowercase());
+                    let all_tools = self.tool_router.list_all();
+                    let matches: Vec<Value> = all_tools
+                        .iter()
+                        .filter(|t| {
+                            if let Some(ref ql) = q {
+                                let name_match = t.name.to_ascii_lowercase().contains(ql);
+                                let desc_match = t
+                                    .description
+                                    .as_deref()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(ql);
+                                name_match || desc_match
+                            } else {
+                                true
+                            }
+                        })
+                        .map(|t| {
+                            json!({
+                                "name": t.name,
+                                "description": t.description,
+                            })
+                        })
+                        .collect();
+                    let res = json_result(json!({
+                        "total_tools": all_tools.len(),
+                        "matched": matches.len(),
+                        "tools": matches,
+                    }))?;
+                    return Ok(res.into());
+                }
+                "describe_tool" => {
+                    let params: DescribeToolParams = serde_json::from_value(Value::Object(
+                        request.arguments.unwrap_or_default(),
+                    ))
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                    let tool = self.tool_router.get(&params.name).ok_or_else(|| {
+                        McpError::invalid_params(
+                            format!("Unknown Audible tool: '{}'", params.name),
+                            None,
+                        )
+                    })?;
+                    let res = json_result(json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.schema_as_json_value(),
+                    }))?;
+                    return Ok(res.into());
+                }
+                "call_tool" => {
+                    let params: CallToolMetaParams = serde_json::from_value(Value::Object(
+                        request.arguments.unwrap_or_default(),
+                    ))
+                    .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                    let mut inner = CallToolRequestParams::new(params.name);
+                    if let Some(args) = params.arguments {
+                        inner = inner.with_arguments(args);
+                    }
+                    let tcc = ToolCallContext::new(self, inner, context);
+                    return self.tool_router.call(tcc).await;
+                }
+                _ => {}
+            }
+        }
+        let tcc = ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
     }
 
     async fn list_resources(
@@ -767,4 +1305,61 @@ impl ServerHandler for AudibleMcpServer {
             )),
         }
     }
+}
+
+/// Build an Axum HTTP router exposing Streamable HTTP MCP at `/mcp` and health checks at `/health`.
+/// If `bearer_token` is `Some(token)`, all `/mcp` requests must include `Authorization: Bearer <token>`.
+pub fn build_http_router(server: AudibleMcpServer, bearer_token: Option<String>) -> Router {
+    let lazy = server.is_lazy();
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default(),
+    );
+
+    let mcp_router = Router::new().nest_service("/mcp", service);
+    let mcp_router = if let Some(expected) = bearer_token.filter(|t| !t.is_empty()) {
+        let expected = Arc::new(expected);
+        mcp_router.layer(middleware::from_fn(
+            move |req: Request<Body>, next: Next| {
+                let expected = Arc::clone(&expected);
+                async move {
+                    let authorized = req
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .map(|tok| tok == expected.as_str())
+                        .unwrap_or(false);
+                    if authorized {
+                        next.run(req).await
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            axum::Json(
+                                json!({ "error": "Unauthorized: invalid or missing Bearer token" }),
+                            ),
+                        )
+                            .into_response()
+                    }
+                }
+            },
+        ))
+    } else {
+        mcp_router
+    };
+
+    let health_router = Router::new().route(
+        "/health",
+        get(move || async move {
+            axum::Json(json!({
+                "status": "ok",
+                "server": "audible-mcp",
+                "version": env!("CARGO_PKG_VERSION"),
+                "lazy": lazy,
+            }))
+        }),
+    );
+
+    health_router.merge(mcp_router)
 }
