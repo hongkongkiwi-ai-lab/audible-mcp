@@ -712,6 +712,7 @@ pub fn create_s256_code_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct OAuthSession {
     pub oauth_url: String,
     pub serial: String,

@@ -22,3 +22,15 @@ test("WASM discovery follows lazy mode changes within one isolate", async () => 
     assert.equal(templates.result.resourceTemplates.length, 5);
   }
 });
+
+test("Amazon login binds the redirect to the selected marketplace", async () => {
+  const { begin_login, finish_login } = await import("../wasm/audible_mcp_wasm.js");
+  const state = begin_login("uk");
+  const session = JSON.parse(state);
+  const login = new URL(session.oauth_url);
+  assert.equal(login.hostname, "www.amazon.co.uk");
+  assert.equal(login.searchParams.get("openid.oa2.code_challenge_method"), "S256");
+  assert.ok(!session.oauth_url.includes(session.code_verifier));
+  await assert.rejects(finish_login(state, "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=test"));
+  await assert.rejects(finish_login(state, "https://www.amazon.co.uk/ap/maplanding"));
+});
