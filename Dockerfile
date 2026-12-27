@@ -23,8 +23,12 @@ ENV AUDIBLE_CONFIG_DIR=/home/audible/.audible
 USER audible
 EXPOSE 8000
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["/usr/local/bin/audible-mcp", "healthcheck", "--url", "http://127.0.0.1:8000/health"]
+
 ENTRYPOINT ["audible-mcp"]
-# Default to Streamable HTTP MCP server for Docker and Apple Container;
-# override for CLI or stdio: `docker run --rm audible-mcp doctor`
+# Default to Streamable HTTP MCP server for Docker and Apple Container.
+# Non-loopback bindings require MCP_API_KEY (or MCP_ALLOW_UNAUTHENTICATED=1 to opt in explicitly).
+# Override for CLI or stdio: `docker run --rm audible-mcp doctor`
 # or `docker run -i --rm audible-mcp serve --transport stdio`
 CMD ["serve", "--transport", "http", "--host", "0.0.0.0", "--port", "8000"]
