@@ -18,6 +18,7 @@ test("WASM discovery follows lazy mode changes within one isolate", async () => 
     const response = await handle_mcp_request(JSON.stringify(batch), undefined, undefined, undefined, lazy);
     const [tools, prompts, templates] = JSON.parse(response);
     assert.equal(tools.result.tools.length, lazy ? 3 : 62);
+    assert.ok(!tools.result.tools.some(t => t.name === "download_audiobook"));
     assert.equal(prompts.result.prompts.length, 4);
     assert.equal(templates.result.resourceTemplates.length, 5);
   }
