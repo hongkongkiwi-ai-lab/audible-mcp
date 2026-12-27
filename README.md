@@ -1,16 +1,29 @@
-# audible-mcp
+![Audio  /  Rust + MCP · Listening history](.github/readme.svg)
 
-A **100% pure-Rust** Model Context Protocol (MCP) server and client library for [Audible](https://www.audible.com) — zero Python runtime required.
+# Audible MCP
 
-Implements Audible's internal API, RSA-SHA256 ADP request signing, OAuth PKCE browser login, device registration/deregistration (logout), `audible-cli`-compatible AES-256-CBC auth file encryption/decryption (both `json` and `bytes` formats), legacy activation bytes extraction, and ADRM voucher decryption natively in Rust using [`rmcp`](https://crates.io/crates/rmcp).
+**Pick up where you left off in Audible. Check listening positions, search your library and export bookmarks and notes to Markdown.**
+
+[Install](#installation) · [Sign in](#quick-start) · [Purchases](#purchasing-safety) · [Resources](#mcp-resources-3)
+
+After signing in, list the positions of your in-progress books. Replace the sample ASIN with one from your library to save its annotations.
+
+```sh
+audible-mcp sync --all --status in_progress
+audible-mcp export-notes B002V5BI6O -o notes.md
+```
+
+The [Audible](https://www.audible.com) client library and MCP server both run in Rust.
+
+The client implements Audible's internal API, RSA-SHA256 ADP request signing, OAuth PKCE browser login, device registration/deregistration (logout), `audible-cli`-compatible AES-256-CBC auth file encryption/decryption (both `json` and `bytes` formats), legacy activation bytes extraction, and ADRM voucher decryption natively in Rust using [`rmcp`](https://crates.io/crates/rmcp).
 
 ## Features
 
-- **59 MCP Tools** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete & Markdown export, unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
+- **MCP tools** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete & Markdown export, unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
 - **3 MCP Resources**: `audible://profiles`, `audible://library/summary`, and `audible://whispersync`.
 - **Lazy Loading Mode (`--lazy` / `AUDIBLE_MCP_LAZY=1`)**:
   - **Lazy Client Cache**: Zero auth file I/O or network calls at server startup; clients are lazily decrypted and cached per profile on first tool call.
-  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke any of the 59 Audible tools on demand.
+  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke the Audible tools on demand.
 - **Stdio & Streamable HTTP** transports (`--transport stdio` or `--transport http` / `streamable-http`), with `GET /health` and optional Bearer token authentication (`--bearer-token` / `AUDIBLE_MCP_AUTH_TOKEN`).
 - **Drop-in `audible-cli` compatibility**: Reads existing `~/.audible/config.toml` profiles and plaintext, `json`-encrypted, or `bytes`-encrypted auth files, plus built-in `auth`, `logout`/`deregister`, `encrypt`, `decrypt`, and `doctor` CLI subcommands.
 
@@ -231,7 +244,7 @@ npm run build:wasm
 npm run deploy
 ```
 
-## Available MCP Tools (58)
+## Available MCP Tools
 
 | Category | Tools |
 |---|---|
