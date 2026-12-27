@@ -15,14 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: tar.gz
-            bin: audible-mcp
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: audible-mcp
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
@@ -32,59 +24,12 @@ jobs:
             archive: zip
             bin: audible-mcp.exe
 
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout repository (SHA-256 compatible)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git init --object-format=sha256
-          git remote add origin "https://github.com/${{ github.repository }}.git"
-          git -c "http.extraHeader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch --depth=1 origin "$GITHUB_SHA"
-          git checkout --force FETCH_HEAD
-
-      - name: Install Linux audio development libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Verify release tag matches Cargo version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version' | tr -d '\r')
-          test "$GITHUB_REF_NAME" = "v$version"
-
-      - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }}
-
-      - name: Package tar.gz
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: |
-          mkdir -p dist
-          tar -czf "dist/audible-mcp-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
-
-      - name: Package zip
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}" `
-            -DestinationPath "dist/audible-mcp-${{ matrix.target }}.zip"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: audible-mcp-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
+    uses: ./.github/workflows/package.yml
+    with:
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      archive: ${{ matrix.archive }}
+      bin: ${{ matrix.bin }}
 
   release:
     needs: build
@@ -95,13 +40,17 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: audible-mcp-x86_64-unknown-linux-gnu
           path: artifacts
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: audible-mcp-x86_64-pc-windows-msvc
+          path: artifacts
 
       - name: Generate SHA256SUMS
         run: |
           cd artifacts
-          test "$(find . -type f | wc -l)" -eq 4
+          test "$(find . -type f | wc -l)" -eq 2
           sha256sum -- audible-mcp-* > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
@@ -110,3 +59,43 @@ jobs:
         with:
           files: artifacts/*
           generate_release_notes: true
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: audible-mcp
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: audible-mcp
+    uses: ./.github/workflows/package.yml
+    with:
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      archive: ${{ matrix.archive }}
+      bin: ${{ matrix.bin }}
+
+  publish-macos:
+    needs: [release, macos]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: audible-mcp-*-apple-darwin
+          path: artifacts
+          merge-multiple: true
+      - name: Attach Mac archives and checksums to the existing release
+        working-directory: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -- audible-mcp-{aarch64,x86_64}-apple-darwin.tar.gz > SHA256SUMS-macOS.txt
+          sha256sum --check SHA256SUMS-macOS.txt
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" ./*

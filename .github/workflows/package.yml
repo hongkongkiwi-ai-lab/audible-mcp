@@ -1,0 +1,73 @@
+name: Build release archive
+on:
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      archive:
+        type: string
+        required: true
+      bin:
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ${{ inputs.os }}
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git -c "http.extraHeader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')" fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --force FETCH_HEAD
+
+      - name: Install Linux audio development libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify release tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[0].version' | tr -d '\r')
+          test "$GITHUB_REF_NAME" = "v$version"
+
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ inputs.target }}
+
+      - name: Package tar.gz
+        if: inputs.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          tar -czf "dist/audible-mcp-${{ inputs.target }}.tar.gz" \
+            -C "target/${{ inputs.target }}/release" "${{ inputs.bin }}"
+
+      - name: Package zip
+        if: inputs.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "target/${{ inputs.target }}/release/${{ inputs.bin }}" `
+            -DestinationPath "dist/audible-mcp-${{ inputs.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audible-mcp-${{ inputs.target }}
+          path: dist/*
+          if-no-files-found: error

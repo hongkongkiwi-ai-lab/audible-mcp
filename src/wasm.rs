@@ -286,3 +286,39 @@ pub async fn handle_mcp_request(
 pub fn server_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
+
+/// Private Worker binding. Only the sign-in URL may be sent to the browser in plaintext.
+#[wasm_bindgen]
+pub fn begin_login(country: &str) -> Result<String, JsValue> {
+    let locale = crate::locale::Locale::from_country_code(country)
+        .map_err(|_| JsValue::from_str("Unknown marketplace"))?;
+    let session = crate::auth::build_oauth_session(locale, None, false)
+        .map_err(|_| JsValue::from_str("Unable to start login"))?;
+    serde_json::to_string(&session).map_err(|_| JsValue::from_str("Unable to encode login"))
+}
+
+#[wasm_bindgen]
+pub async fn finish_login(state: &str, redirect: &str) -> Result<String, JsValue> {
+    use crate::auth::{OAuthSession, extract_authorization_code, register_device};
+    let invalid = || JsValue::from_str("Invalid login response");
+    let session: OAuthSession = serde_json::from_str(state).map_err(|_| invalid())?;
+    let locale = crate::locale::Locale::from_country_code(&session.locale.country_code)
+        .map_err(|_| invalid())?;
+    let url = url::Url::parse(redirect.trim()).map_err(|_| invalid())?;
+    if session.locale != locale
+        || session.with_username
+        || url.scheme() != "https"
+        || url.host_str() != Some(&format!("www.amazon.{}", locale.domain))
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/ap/maplanding"
+    {
+        return Err(invalid());
+    }
+    let code = extract_authorization_code(redirect).map_err(|_| invalid())?;
+    let auth = register_device(&reqwest::Client::new(), &session, &code)
+        .await
+        .map_err(|_| JsValue::from_str("Amazon registration failed"))?;
+    serde_json::to_string(&auth.data).map_err(|_| invalid())
+}

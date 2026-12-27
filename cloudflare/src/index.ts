@@ -2,24 +2,12 @@ import { MAX_MCP_BODY_BYTES, readMcpBody } from "./request-body";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { accessHandler } from "./access-handler";
 import type { Env } from "./types";
-import {
-  initSync,
-  handle_mcp_request,
-  server_version,
-} from "../wasm/audible_mcp_wasm.js";
-import wasmModule from "../wasm/audible_mcp_wasm_bg.wasm";
-
-let wasmInitialized = false;
-
-function ensureWasm(): void {
-  if (!wasmInitialized) {
-    initSync({ module: wasmModule });
-    wasmInitialized = true;
-  }
-}
+import { ensureWasm, handle_mcp_request, server_version } from "./runtime";
+import { readAccount } from "./account";
+import type { AuthProps } from "./types";
 
 const mcpApiHandler = {
-  async fetch(request: Request, rawEnv: unknown): Promise<Response> {
+  async fetch(request: Request, rawEnv: unknown, ctx: ExecutionContext): Promise<Response> {
     const env = rawEnv as Env;
     if (request.method === "DELETE") {
       return new Response(null, { status: 204 });
@@ -63,11 +51,18 @@ const mcpApiHandler = {
       env.AUDIBLE_MCP_LAZY?.toLowerCase() === "yes";
 
     try {
+      const sub = (ctx.props as Partial<AuthProps>)?.sub;
+      if (!sub) return new Response("Missing identity", { status: 403 });
+      const account = env.AUDIBLE_AUTH_JSON ? null : await readAccount(env, sub);
+      if (!account && !env.AUDIBLE_AUTH_JSON) {
+        return Response.json({ error: "Connect Audible at /connect and retry in one minute." },
+          { status: 403, headers: { "Cache-Control": "no-store" } });
+      }
       const responseJson = await handle_mcp_request(
         body,
-        env.AUDIBLE_AUTH_JSON,
-        env.AUDIBLE_AUTH_PASSWORD,
-        env.AUDIBLE_LOCALE,
+        account ?? env.AUDIBLE_AUTH_JSON,
+        account ? undefined : env.AUDIBLE_AUTH_PASSWORD,
+        account ? undefined : env.AUDIBLE_LOCALE,
         lazy,
       );
 
@@ -93,7 +88,7 @@ const mcpApiHandler = {
           id: null,
           error: {
             code: isParseOrInvalid ? -32700 : -32603,
-            message,
+            message: isParseOrInvalid ? "Invalid JSON-RPC" : "Unable to process MCP request",
           },
         },
         { status: isParseOrInvalid ? 400 : 500 },

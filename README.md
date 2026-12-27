@@ -243,7 +243,8 @@ npx wrangler secret put ACCESS_AUTHORIZATION_URL
 npx wrangler secret put ACCESS_TOKEN_URL
 npx wrangler secret put ACCESS_JWKS_URL
 openssl rand -hex 32 | npx wrangler secret put COOKIE_ENCRYPTION_KEY
-npx wrangler secret put AUDIBLE_AUTH_JSON < ~/.audible/audible.json
+# Optional shared account only. Omit for per-user sign-in.
+# npx wrangler secret put AUDIBLE_AUTH_JSON < ~/.audible/audible.json
 # Optional if AUDIBLE_AUTH_JSON is encrypted:
 # npx wrangler secret put AUDIBLE_AUTH_PASSWORD
 ```
@@ -256,6 +257,15 @@ npm install
 npm run build:wasm
 npm run deploy
 ```
+
+4. Visit `/connect` on the Worker and authenticate through Cloudflare Access. Choose your Audible marketplace and open Amazon in a new tab. After login, copy the complete final Amazon `/ap/maplanding` URL into the protected form within ten minutes. Treat the URL as a secret. Never paste it in chat.
+5. Add the Worker’s `/mcp` URL to your MCP client, sign in with the same Access identity and approve the displayed client and redirect address. You can also link Audible during client authorization.
+
+Each Access subject has a separate encrypted device record in OAUTH_KV. Keep COOKIE_ENCRYPTION_KEY stable and use a separate namespace for each deployment. Changing that key requires relinking. Visit `/connect` to disconnect. Allow a minute for KV changes to propagate. Disconnecting removes the Worker’s copy. Revoke the device separately in Amazon settings. If you configure AUDIBLE_AUTH_JSON, every approved Access user can use that shared account.
+
+## Release archives
+
+Tag builds publish Windows and Linux archives with SHA256SUMS.txt. The Mac jobs run independently and append both architectures with SHA256SUMS-macOS.txt when available. A manual run on a branch builds artifacts without publishing.
 
 ## Available MCP Tools (60)
 
