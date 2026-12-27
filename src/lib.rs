@@ -5,3 +5,5 @@ pub mod error;
 pub mod locale;
 pub mod player;
 pub mod server;
+#[cfg(target_arch = "wasm32")]
+pub mod wasm;

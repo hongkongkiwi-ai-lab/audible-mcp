@@ -1,11 +1,17 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
+#[cfg(not(target_arch = "wasm32"))]
 use axum::Router;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::body::Body;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::http::{Request, StatusCode, header};
+#[cfg(not(target_arch = "wasm32"))]
 use axum::middleware::{self, Next};
+#[cfg(not(target_arch = "wasm32"))]
 use axum::response::IntoResponse;
+#[cfg(not(target_arch = "wasm32"))]
 use axum::routing::get;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_input};
@@ -17,7 +23,9 @@ use rmcp::model::{
     ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
+#[cfg(not(target_arch = "wasm32"))]
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+#[cfg(not(target_arch = "wasm32"))]
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_router};
 use schemars::JsonSchema;
@@ -295,17 +303,6 @@ pub struct RawApiRequestParams {
     pub params: Option<HashMap<String, String>>,
     /// Optional JSON request body for POST/PUT.
     pub body: Option<Value>,
-    /// Optional audible profile name.
-    pub profile: Option<String>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct AddToLibraryParams {
-    /// Audible product ASIN.
-    pub asin: String,
-    /// True for Audible Plus / AYCL titles (uses PUT instead of POST).
-    #[serde(default)]
-    pub is_aycl: bool,
     /// Optional audible profile name.
     pub profile: Option<String>,
 }
@@ -1334,20 +1331,7 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    // --- Library Mutations, Podcasts, Companion PDF & DRM ---
-
-    #[tool(description = "Add an audiobook or Audible Plus/AYCL title to your library.")]
-    async fn add_to_library(
-        &self,
-        Parameters(p): Parameters<AddToLibraryParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let client = self.resolve_client(p.profile.as_deref())?;
-        let res = client
-            .add_to_library(&p.asin, p.is_aycl)
-            .await
-            .map_err(to_mcp_err)?;
-        json_result(res)
-    }
+    // --- Library Management, Podcasts, Companion PDF & DRM ---
 
     #[tool(description = "Remove an Audible Plus/AYCL or removable title from your library.")]
     async fn remove_from_library(
@@ -1552,20 +1536,24 @@ impl AudibleMcpServer {
     // --- Power-user Raw API Escape Hatch ---
 
     #[tool(
-        description = "Call any Audible API endpoint directly with automatic ADP request signing."
+        description = "Call any read-only (GET) Audible API endpoint directly with automatic ADP request signing. Mutating/purchasing methods are disabled in MCP."
     )]
     async fn audible_api_request(
         &self,
         Parameters(p): Parameters<RawApiRequestParams>,
     ) -> Result<CallToolResult, McpError> {
+        let method = p.method.as_deref().unwrap_or("GET");
+        if !method.trim().eq_ignore_ascii_case("GET") {
+            return Err(McpError::invalid_params(
+                format!(
+                    "audible_api_request in MCP is read-only (GET only) to prevent unintended purchases or account mutations; got '{method}'."
+                ),
+                None,
+            ));
+        }
         let client = self.resolve_client(p.profile.as_deref())?;
         let res = client
-            .raw_api_request(
-                &p.path,
-                p.method.as_deref().unwrap_or("GET"),
-                p.params.as_ref(),
-                p.body.as_ref(),
-            )
+            .raw_api_request(&p.path, "GET", p.params.as_ref(), None)
             .await
             .map_err(to_mcp_err)?;
         json_result(res)
@@ -1804,6 +1792,7 @@ impl ServerHandler for AudibleMcpServer {
 
 /// Build an Axum HTTP router exposing Streamable HTTP MCP at `/mcp` and health checks at `/health`.
 /// If `bearer_token` is `Some(token)`, all `/mcp` requests must include `Authorization: Bearer <token>`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn build_http_router(server: AudibleMcpServer, bearer_token: Option<String>) -> Router {
     let lazy = server.is_lazy();
     let service = StreamableHttpService::new(

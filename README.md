@@ -137,6 +137,7 @@ AUDIBLE_MCP_AUTH_TOKEN=my-secret-token audible-mcp serve --transport http --port
 ### Environment Variables
 
 - `AUDIBLE_PROFILE`: Pick a specific profile from `~/.audible/config.toml` (defaults to `primary_profile`)
+- `AUDIBLE_AUTH_JSON`: Inline Audible auth JSON (or base64-encoded JSON/encrypted payload) for serverless / Workers deployments
 - `AUDIBLE_AUTH_FILE`: Direct path to an Audible auth file (bypasses `config.toml`)
 - `AUDIBLE_AUTH_PASSWORD`: Password if your auth file is AES-256-CBC encrypted (`json` or `bytes`)
 - `AUDIBLE_LOCALE`: Override marketplace country code (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`)
@@ -144,20 +145,55 @@ AUDIBLE_MCP_AUTH_TOKEN=my-secret-token audible-mcp serve --transport http --port
 - `AUDIBLE_MCP_LAZY`: Set to `1` / `true` to enable lazy tool-loading mode
 - `AUDIBLE_MCP_AUTH_TOKEN`: Require `Authorization: Bearer <token>` on HTTP `/mcp` requests
 
-## Available MCP Tools (59)
+## Purchasing Safety
+
+- Purchasing/acquisition MCP tools (`add_to_library`) are removed from the MCP server, and `audible_api_request` is restricted to read-only `GET` requests.
+- In the Rust library (`AudibleClient`), purchasing/billing/credit-redemption mutations (`add_to_library` with `is_aycl: false`, and mutating purchasing/checkout/order/credit/subscription paths on `raw_api_request`) are **disabled by default** and require explicitly calling `.with_purchasing_enabled(true)`.
+
+## Cloudflare Workers + Cloudflare Access OAuth (Workers-Only, No Containers)
+
+The `cloudflare/` directory deploys `audible-mcp` directly as a **Cloudflare Worker** (compiling the Rust MCP server to `wasm32-unknown-unknown` via `wasm-pack`) protected by OAuth 2.1 (`@cloudflare/workers-oauth-provider`) backed by **Cloudflare Access for SaaS (OIDC)**.
+
+1. Create a **Cloudflare Access for SaaS (OIDC)** application in Zero Trust with callback URL:
+   `https://<your-worker>.workers.dev/callback`
+2. Configure Worker secrets in `cloudflare/`:
+
+```bash
+cd cloudflare
+npx wrangler secret put ACCESS_CLIENT_ID
+npx wrangler secret put ACCESS_CLIENT_SECRET
+npx wrangler secret put ACCESS_AUTHORIZATION_URL
+npx wrangler secret put ACCESS_TOKEN_URL
+npx wrangler secret put ACCESS_JWKS_URL
+openssl rand -hex 32 | npx wrangler secret put COOKIE_ENCRYPTION_KEY
+npx wrangler secret put AUDIBLE_AUTH_JSON < ~/.audible/audible.json
+# Optional if AUDIBLE_AUTH_JSON is encrypted:
+# npx wrangler secret put AUDIBLE_AUTH_PASSWORD
+```
+
+3. Build WASM and deploy:
+
+```bash
+cd cloudflare
+npm install
+npm run build:wasm
+npm run deploy
+```
+
+## Available MCP Tools (58)
 
 | Category | Tools |
 |---|---|
 | **Whispersync & Cross-App Sync** | `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions` |
 | **Local DRM-Free Audio Player** | `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status` |
-| **Library, Plus, Bookmarks & Non-DRM Assets** | `get_library`, `add_to_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
+| **Library, Bookmarks & Non-DRM Assets** | `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
 | **Listening History & Stats** | `get_listening_history`, `get_listening_stats`, `get_badges` |
 | **Catalog & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
 | **Wishlist** | `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist` |
 | **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection` |
-| **Account, Auth & Raw API** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
+| **Account, Auth & Raw API (Read-Only)** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
 
-When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 59 tools above.
+When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 58 tools above.
 
 ## MCP Resources (3)
 

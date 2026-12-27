@@ -2,4 +2,9 @@
 Cargo.lock
 *.json
 !.vscode/*.json
+!cloudflare/*.json
+!cloudflare/*.jsonc
+cloudflare/node_modules
+cloudflare/.wrangler
+cloudflare/wasm
 .DS_Store

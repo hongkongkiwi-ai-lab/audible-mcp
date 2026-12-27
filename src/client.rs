@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use chrono::Utc;
@@ -343,6 +344,45 @@ pub struct CatalogQuery {
     pub page: usize,
 }
 
+/// Returns `true` if a raw Audible API request is a mutating purchasing, checkout,
+/// credit-redemption, subscription, or billing call.
+pub fn is_purchasing_api_request(method: &str, path: &str) -> bool {
+    let m = method.trim().to_ascii_uppercase();
+    if m == "GET" || m == "HEAD" || m == "OPTIONS" {
+        return false;
+    }
+    let clean = path
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    if m == "POST" && clean.ends_with("library/item") {
+        return true;
+    }
+    const BLOCKED_KEYWORDS: &[&str] = &[
+        "purchase",
+        "buy",
+        "checkout",
+        "cart",
+        "order",
+        "credit",
+        "subscription",
+        "membership",
+        "redeem",
+        "payment",
+        "billing",
+        "plan",
+        "gift",
+        "1click",
+        "oneclick",
+        "transaction",
+        "invoice",
+    ];
+    BLOCKED_KEYWORDS.iter().any(|kw| clean.contains(kw))
+}
+
 /// Pure-Rust async Audible API client with automatic ADP RSA-SHA256 request signing.
 #[derive(Debug, Clone)]
 pub struct AudibleClient {
@@ -354,6 +394,7 @@ pub struct AudibleClient {
     sidecar_url: String,
     auth_base_url: Option<String>,
     website_base_url: Option<String>,
+    purchasing_enabled: bool,
 }
 
 impl AudibleClient {
@@ -361,9 +402,12 @@ impl AudibleClient {
         auth: Authenticator,
         resolved: Option<&ResolvedAuthConfig>,
     ) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()?;
+        #[cfg(target_arch = "wasm32")]
+        let http = reqwest::Client::builder().build()?;
         let api_base_url = auth.locale.api_base_url();
         Ok(Self {
             http,
@@ -376,7 +420,20 @@ impl AudibleClient {
             sidecar_url: SIDECAR_URL.to_string(),
             auth_base_url: None,
             website_base_url: None,
+            purchasing_enabled: false,
         })
+    }
+
+    /// Explicitly opt in or out of purchasing / credit-redemption / billing API mutations.
+    /// Disabled (`false`) by default for safety.
+    pub fn with_purchasing_enabled(mut self, enabled: bool) -> Self {
+        self.purchasing_enabled = enabled;
+        self
+    }
+
+    /// Returns whether purchasing / billing API mutations are enabled on this client.
+    pub fn purchasing_enabled(&self) -> bool {
+        self.purchasing_enabled
     }
 
     pub fn from_env_or_profile(profile: Option<&str>) -> Result<Self> {
@@ -2096,6 +2153,11 @@ impl AudibleClient {
 
     /// Add an audiobook or Plus/AYCL title to the user's Audible library.
     pub async fn add_to_library(&self, asin: &str, is_aycl: bool) -> Result<Value> {
+        if !is_aycl && !self.purchasing_enabled {
+            return Err(AudibleError::InvalidInput(
+                "Non-Plus (purchasing/credit) add_to_library is disabled by default. Call `with_purchasing_enabled(true)` on AudibleClient to opt in.".into(),
+            ));
+        }
         let body = json!({ "asin": asin });
         let method = if is_aycl { Method::PUT } else { Method::POST };
         let resp = self
@@ -2801,6 +2863,13 @@ impl AudibleClient {
         params: Option<&HashMap<String, String>>,
         body: Option<&Value>,
     ) -> Result<Value> {
+        if !self.purchasing_enabled && is_purchasing_api_request(method, path) {
+            return Err(AudibleError::InvalidInput(format!(
+                "Purchasing/billing API call '{} {}' is disabled by default. Call `with_purchasing_enabled(true)` on AudibleClient to opt in.",
+                method.to_ascii_uppercase(),
+                path
+            )));
+        }
         let verb = match method.to_ascii_uppercase().as_str() {
             "GET" => Method::GET,
             "POST" => Method::POST,
