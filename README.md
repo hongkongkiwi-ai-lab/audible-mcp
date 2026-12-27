@@ -19,7 +19,7 @@ The client implements Audible's internal API, RSA-SHA256 ADP request signing, OA
 
 ## Features
 
-- **62 MCP Tools (with full MCP `ToolAnnotations`)** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete, cross-library annotation search (`search_annotations`), Markdown export, series listening roadmaps (`get_series_progress`), unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
+- **63 MCP Tools (with full MCP `ToolAnnotations`)** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete, cross-library annotation search (`search_annotations`), Markdown export, series listening roadmaps (`get_series_progress`), unencrypted companion PDF & cover art downloads, native ffmpeg-backed download/decrypt/convert of owned audiobooks to MP3, M4B, M4A, FLAC, WAV, OGG or OPUS using the account-scoped license key/IV (AAXC/ADRM) or legacy activation bytes (AAX/MPEG), pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
 - **MCP Resources, Resource Templates & Prompts**:
   - **3 Static Resources**: `audible://profiles`, `audible://library/summary`, and `audible://whispersync`.
   - **5 Dynamic Resource Templates**: `audible://book/{asin}`, `audible://book/{asin}/chapters`, `audible://book/{asin}/annotations`, `audible://book/{asin}/notes.md`, and `audible://series/{asin}/progress`.
@@ -110,6 +110,11 @@ audible-mcp series B005NAU0G0
 audible-mcp download-pdf B002V5BI6O -o guide.pdf
 audible-mcp download-cover B002V5BI6O -o cover.jpg
 
+# Download an owned audiobook, decrypt it, and convert to MP3 (or m4b/m4a/flac/wav/ogg/opus)
+# Requires ffmpeg with the aax demuxer (or AUDIBLE_FFMPEG / UNSEAL_FFMPEG). Personal archiving only.
+audible-mcp download-audio B002V5BI6O -o book.mp3 --format mp3 --bitrate 128k
+audible-mcp download-audio B002V5BI6O -o book.m4b --format m4b --drm-type auto
+
 # Create or delete bookmarks, notes, and clips in Audible Sidecar
 audible-mcp bookmark-add B002V5BI6O --hms 12:34 --kind note --text "Great quote"
 audible-mcp bookmark-delete B002V5BI6O --hms 12:34 --kind note
@@ -133,7 +138,7 @@ Add to Claude Desktop, Cursor, or any MCP host:
 }
 ```
 
-Enable lazy tool loading (3 meta-tools instead of 62 full schemas):
+Enable lazy tool loading (3 meta-tools instead of 63 full schemas):
 
 ```json
 {
@@ -220,6 +225,8 @@ For hosted edits and downloads connect to `/mcp?mode=standard` or `/mcp?mode=laz
 
 Keep the link private. Request a fresh link if it expires. The native MCP also accepts `output_path` to save directly on the server (8 GiB maximum, no overwrite, HTTP requires an allowed directory). The hosted MCP cannot write to your device. The audio retains Audible protection and requires compatible playback.
 
+For native clients with ffmpeg, call `download_audiobook` (or CLI `download-audio`) to decrypt and convert an owned title directly to MP3, M4B, M4A, FLAC, WAV, OGG, or OPUS.
+
 ### Hosted Code Mode
 
 The Cloudflare Worker defaults to two tools. Call `search` with a keyword such as `library` to get up to five ranked signatures. Pass the returned `cursor` with the same query for more. Call `execute` with an async JavaScript function body as `code`. Return JSON and select only the fields needed. For example, count in-progress books across linked profiles in one call.
@@ -255,6 +262,7 @@ For individual titles use `page.items.map(({ asin, title }) => ({ asin, title })
 - `MCP_PROXY`: Outbound proxy URL for all schemes (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`)
 - `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `SOCKS_PROXY` / `NO_PROXY`: Standard proxy environment variables (case-insensitive)
 - `MCP_PROXY_INSECURE`: Set to `1` / `true` / `yes` to skip TLS verification when using an intercepting proxy
+- `AUDIBLE_FFMPEG` / `UNSEAL_FFMPEG`: Path to the ffmpeg executable used by `download_audiobook` / `download-audio` (default: `ffmpeg` on `PATH`)
 
 ## Purchasing Safety
 
@@ -311,7 +319,7 @@ Keep each deployment’s identity provider separate. Google mode rejects legacy 
 
 Tag builds publish Windows and Linux archives with SHA256SUMS.txt. The Mac jobs run independently and append both architectures with SHA256SUMS-macOS.txt when available. A manual run on a branch builds artifacts without publishing.
 
-## Available MCP Tools (62)
+## Available MCP Tools (63)
 
 Every tool includes MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP hosts can enforce read-only / confirmation policies accurately.
 
@@ -319,14 +327,16 @@ Every tool includes MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `i
 |---|---|
 | **Whispersync & Cross-App Sync** | `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions` |
 | **Local DRM-Free Audio Player** | `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status` |
-| **Library, Bookmarks & Downloads** | `get_library`, `edit_books`, `download_book`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
+| **Library, Bookmarks & Downloads** | `get_library`, `edit_books`, `download_book`, `download_audiobook`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
 | **Listening History & Stats** | `get_listening_history`, `get_listening_stats`, `get_badges` |
 | **Catalog, Series & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_series_progress`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
 | **Wishlist** | `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist` |
 | **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection` |
 | **Account, Auth & Raw API (Read-Only)** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
 
-When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 62 tools above.
+When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 63 tools above.
+
+`download_audiobook` is native-only and requires `ffmpeg` with the `aax` demuxer (override with `AUDIBLE_FFMPEG` or `UNSEAL_FFMPEG`). It requests a download license, decrypts the ADRM/AAXC voucher with the registered device key (or uses activation bytes for legacy MPEG/AAX), streams the payload to a temporary file, removes protection, converts to MP3/M4B/M4A/FLAC/WAV/OGG/OPUS, deletes the temporary encrypted payload, and never overwrites an existing output file or returns key material. Use it only for personal archiving of titles you own.
 
 ## MCP Resources, Templates & Prompts
 

@@ -1,6 +1,6 @@
 ---
 name: audible-mcp
-description: Pure-Rust Audible CLI and MCP server for library management, Whispersync playback syncing, bookmark/note export, companion PDF/cover downloads, and local DRM-free audio playback. Use when the user asks about their Audible library, listening progress, Whispersync positions, bookmarks/notes, wishlist, collections, or catalog search.
+description: Pure-Rust Audible CLI and MCP server for library management, Whispersync playback syncing, bookmark/note export, companion PDF/cover downloads, owned audiobook decrypt/MP3 conversion, and local DRM-free audio playback. Use when the user asks about their Audible library, listening progress, Whispersync positions, bookmarks/notes, wishlist, collections, or catalog search.
 license: MIT
 ---
 
@@ -45,6 +45,7 @@ Key environment variables:
 | `MCP_PROXY` | Outbound proxy URL for all schemes (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`) |
 | `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `SOCKS_PROXY` / `NO_PROXY` | Standard proxy variables (overridden by `--proxy` / `--no-proxy` flags and `MCP_PROXY`) |
 | `MCP_PROXY_INSECURE` | Set `1` / `true` to skip TLS verification for intercepting proxies |
+| `AUDIBLE_FFMPEG` / `UNSEAL_FFMPEG` | Path to ffmpeg with the `aax` demuxer for `download_audiobook` / `download-audio` (defaults to `ffmpeg` on `PATH`) |
 
 ## CLI Usage
 
@@ -73,6 +74,9 @@ audible-mcp bookmark-delete B002V5BI6O --hms 12:34 --kind note
 audible-mcp download-pdf B002V5BI6O -o guide.pdf
 audible-mcp download-cover B002V5BI6O -o cover.jpg
 
+# Download an owned audiobook, decrypt it, and convert to MP3/M4B/M4A/FLAC/WAV/OGG/OPUS with ffmpeg
+audible-mcp download-audio B002V5BI6O -o book.mp3 --format mp3 --bitrate 128k
+
 # Local DRM-free audio playback (.mp3, .m4a, .m4b, .flac, .wav, .ogg) with Whispersync
 audible-mcp play ./book.m4b --asin B002V5BI6O --speed 1.25
 ```
@@ -92,7 +96,7 @@ audible-mcp play ./book.m4b --asin B002V5BI6O --speed 1.25
 }
 ```
 
-Remove `--lazy` to expose all 62 tools directly instead of the 3 lazy discovery meta-tools (`search_tools`, `describe_tool`, `call_tool`).
+Remove `--lazy` to expose all 63 tools directly instead of the 3 lazy discovery meta-tools (`search_tools`, `describe_tool`, `call_tool`).
 
 ### Streamable HTTP
 
@@ -112,10 +116,10 @@ Hosted Cloudflare clients see `search` and `execute` by default. Search for a re
 
 For cross-account searches pass `profiles` to `get_library`. For edits and downloads use standard or lazy MCP. Check each `edit_books` result. Treat `download_book` URLs as private and temporary. Audio retains Audible protection.
 
-62 tools (all annotated with MCP `ToolAnnotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across:
+63 tools (all annotated with MCP `ToolAnnotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across:
 - **Whispersync**: `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions`
 - **Local Audio Player**: `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status`
-- **Library, Annotations & Assets**: `get_library`, `edit_books`, `download_book`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`
+- **Library, Annotations & Assets**: `get_library`, `edit_books`, `download_book`, `download_audiobook`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`
 - **History & Stats**: `get_listening_history`, `get_listening_stats`, `get_badges`
 - **Catalog, Series & Discovery**: `search_catalog`, `get_catalog_product`, `get_series_books`, `get_series_progress`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories`
 - **Wishlist & Collections**: `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist`, `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection`
@@ -134,5 +138,5 @@ Use `list_profiles` to identify the appropriate account and marketplace. Pass it
 ## Cautions
 
 - Purchasing and credit-redemption tools are intentionally excluded from the MCP server, and `audible_api_request` is restricted to allowlisted `GET` requests. Standard builds exclude paid operations at compile time.
-- Never log or expose auth files, `AUDIBLE_AUTH_JSON`, or `AUDIBLE_AUTH_PASSWORD`.
+- Never log or expose auth files, `AUDIBLE_AUTH_JSON`, or `AUDIBLE_AUTH_PASSWORD`. `download_audiobook` is native-only, never returns license key/IV material, never overwrites existing files, and must be used only for personal archiving of titles you own.
 - Logs and proxy override warnings go to `stderr` so `stdout` stays clean for stdio JSON-RPC framing.

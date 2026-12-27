@@ -10,6 +10,9 @@ pub enum AudibleError {
     #[error("Crypto error: {0}")]
     Crypto(String),
 
+    #[error("External tool error: {0}")]
+    Tool(String),
+
     #[error("Locale error: {0}")]
     Locale(String),
 

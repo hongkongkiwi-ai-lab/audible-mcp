@@ -93,7 +93,7 @@ enum Commands {
             value_delimiter = ','
         )]
         allowed_hosts: Vec<String>,
-        /// Allowed local directory for MCP file-system tools (download_companion_pdf, download_cover, player_play).
+        /// Allowed local directory for MCP file-system tools (download_companion_pdf, download_cover, download_audiobook, player_play).
         /// Required to enable file-system tools over HTTP transport.
         #[arg(long, env = "AUDIBLE_MCP_ALLOWED_DIR")]
         allowed_dir: Option<PathBuf>,
@@ -301,6 +301,32 @@ enum Commands {
         /// Destination file path on disk.
         #[arg(short, long)]
         output: PathBuf,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Download an owned audiobook, decrypt it, and convert to MP3/M4B/M4A/FLAC/WAV/OGG/OPUS with ffmpeg.
+    DownloadAudio {
+        /// Audible product ASIN.
+        asin: String,
+        /// Destination file path on disk (never overwritten).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Output format: mp3 (default), m4b, m4a, flac, wav, ogg, opus. Inferred from output extension when omitted.
+        #[arg(long)]
+        format: Option<String>,
+        /// Lossy audio bitrate such as '128k' or '192k' (defaults: 128k MP3/OGG, 96k OPUS).
+        #[arg(long)]
+        bitrate: Option<String>,
+        /// Audio quality: High (default) or Normal.
+        #[arg(long, default_value = "High")]
+        quality: String,
+        /// DRM type: auto (default), Adrm (AAXC), or Mpeg (legacy AAX).
+        #[arg(long)]
+        drm_type: Option<String>,
         /// Profile name from ~/.audible/config.toml.
         #[arg(long)]
         profile: Option<String>,
@@ -585,6 +611,28 @@ async fn main() -> Result<()> {
             profile,
             password,
         } => run_download_cover(&asin, &output, profile.as_deref(), password.as_deref()).await,
+        Commands::DownloadAudio {
+            asin,
+            output,
+            format,
+            bitrate,
+            quality,
+            drm_type,
+            profile,
+            password,
+        } => {
+            run_download_audio(
+                &asin,
+                &output,
+                format.as_deref(),
+                bitrate.as_deref(),
+                &quality,
+                drm_type.as_deref(),
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
         Commands::BookmarkAdd {
             asin,
             ms,
@@ -1053,6 +1101,26 @@ async fn run_download_cover(
     let (auth, resolved) = load_authenticator(profile, password)?;
     let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
     let res = client.download_cover(asin, output).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_download_audio(
+    asin: &str,
+    output: &std::path::Path,
+    format: Option<&str>,
+    bitrate: Option<&str>,
+    quality: &str,
+    drm_type: Option<&str>,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client
+        .download_audiobook(asin, quality, format, bitrate, drm_type, output)
+        .await?;
     println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }

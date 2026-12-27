@@ -9,6 +9,10 @@ use serde_json::{Map, Value, json};
 use tokio::sync::RwLock;
 use url::Url;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audiobook::{
+    AudioFormat, DecryptKey, ffmpeg_args, ffmpeg_program, run_ffmpeg, validate_bitrate,
+};
 use crate::auth::{Authenticator, ResolvedAuthConfig, load_authenticator};
 use crate::crypto::{decrypt_adrm_voucher, extract_activation_bytes, sign_request};
 use crate::error::{AudibleError, Result};
@@ -2827,7 +2831,7 @@ impl AudibleClient {
             json!({"asin":license["asin"],"quality":license["quality"],"protected":true});
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = output {
-            let size = self.save_book(url, path).await?;
+            let size = self.save_book(url, path, None).await?;
             result["bytes_written"] = json!(size);
             result["output_path"] = json!(path);
             return Ok(result);
@@ -2836,8 +2840,203 @@ impl AudibleClient {
         Ok(result)
     }
 
+    /// Download an owned audiobook, decrypt it, and convert it with ffmpeg.
+    ///
+    /// ADRM/AAXC payloads are decrypted with the account-scoped key and IV from
+    /// the decrypted download license voucher. Legacy MPEG/AAX payloads use the
+    /// account activation bytes. The temporary encrypted download is removed
+    /// automatically; no key material is returned.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn save_book(&self, url: Url, path: &std::path::Path) -> Result<u64> {
+    pub async fn download_audiobook(
+        &self,
+        asin: &str,
+        quality: &str,
+        format: Option<&str>,
+        bitrate: Option<&str>,
+        drm_type: Option<&str>,
+        output: &std::path::Path,
+    ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
+        let format = match format {
+            Some(raw) => AudioFormat::parse(raw)?,
+            None => AudioFormat::from_output_path(output).unwrap_or(AudioFormat::Mp3),
+        };
+        let bitrate = validate_bitrate(format, bitrate)?;
+        if output.file_name().is_none() {
+            return Err(AudibleError::InvalidInput(
+                "output_path must include a file name".into(),
+            ));
+        }
+        if output.try_exists()? {
+            return Err(AudibleError::InvalidInput(
+                "Output file already exists".into(),
+            ));
+        }
+
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let temp_parent = std::fs::canonicalize(parent)?;
+        let temp_dir = tempfile::Builder::new()
+            .prefix(".audible-mcp-")
+            .tempdir_in(temp_parent)?;
+
+        let (chosen_drm, license, decrypt_key) = self
+            .acquire_audiobook_license(asin, quality, drm_type)
+            .await?;
+        let raw_url = license
+            .pointer("/license/content_license/content_metadata/content_url/offline_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AudibleError::InvalidInput("Audible did not provide an offline download URL".into())
+            })?;
+        let url = self.validate_asset_download_url(raw_url)?;
+        let expected_size = license
+            .pointer(
+                "/license/content_license/content_metadata/content_reference/content_size_in_bytes",
+            )
+            .and_then(Value::as_u64);
+
+        let input_name = if chosen_drm == "Adrm" {
+            "input.aaxc"
+        } else {
+            "input.aax"
+        };
+        let input_path = temp_dir.path().join(input_name);
+        self.save_book(url, &input_path, expected_size).await?;
+
+        let temp_output = temp_dir
+            .path()
+            .join(format!("output.{}", format.extension()));
+        let args = ffmpeg_args(
+            &input_path,
+            &temp_output,
+            &decrypt_key,
+            format,
+            bitrate.as_deref(),
+        )?;
+        run_ffmpeg(&ffmpeg_program(), &args).await?;
+
+        let meta = std::fs::metadata(&temp_output)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(AudibleError::Tool("ffmpeg produced no output".into()));
+        }
+        if output.try_exists()? {
+            return Err(AudibleError::InvalidInput(
+                "Output file already exists".into(),
+            ));
+        }
+        std::fs::rename(&temp_output, output)?;
+
+        Ok(json!({
+            "asin": asin,
+            "quality": license["quality"],
+            "drm_type": chosen_drm,
+            "format": format.as_str(),
+            "bitrate": bitrate,
+            "output_path": output,
+            "bytes_written": meta.len(),
+        }))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub async fn download_audiobook(
+        &self,
+        _asin: &str,
+        _quality: &str,
+        _format: Option<&str>,
+        _bitrate: Option<&str>,
+        _drm_type: Option<&str>,
+        _output: &std::path::Path,
+    ) -> Result<Value> {
+        Err(AudibleError::InvalidInput(
+            "Audiobook download and conversion requires native audible-mcp with ffmpeg".into(),
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn acquire_audiobook_license(
+        &self,
+        asin: &str,
+        quality: &str,
+        drm_type: Option<&str>,
+    ) -> Result<(String, Value, DecryptKey)> {
+        let requested = drm_type.unwrap_or("auto").trim().to_ascii_lowercase();
+        let requested = match requested.as_str() {
+            "" | "auto" => "auto",
+            "adrm" | "aaxc" => "Adrm",
+            "mpeg" | "aax" => "Mpeg",
+            other => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported drm_type '{other}'. Expected 'auto', 'Adrm', or 'Mpeg'"
+                )));
+            }
+        };
+
+        if requested != "Mpeg" {
+            let license = self
+                .get_content_license(asin, quality, "Adrm", true)
+                .await?;
+            let granted = license
+                .pointer("/license/content_license/status_code")
+                .and_then(Value::as_str)
+                == Some("Granted");
+            if granted {
+                if let Some(voucher) = license.get("decrypted_voucher") {
+                    let key = voucher.get("key").and_then(Value::as_str).ok_or_else(|| {
+                        AudibleError::Auth("ADRM voucher is missing its key".into())
+                    })?;
+                    let iv = voucher.get("iv").and_then(Value::as_str).ok_or_else(|| {
+                        AudibleError::Auth("ADRM voucher is missing its IV".into())
+                    })?;
+                    let decrypt_key = DecryptKey::audible(key, iv)?;
+                    return Ok(("Adrm".into(), license, decrypt_key));
+                }
+                if requested == "Adrm" {
+                    let detail = license
+                        .get("voucher_decrypt_error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Audible did not return a usable ADRM voucher");
+                    return Err(AudibleError::Auth(format!(
+                        "Could not decrypt ADRM audio voucher: {detail}"
+                    )));
+                }
+            } else if requested == "Adrm" {
+                return Err(AudibleError::Auth(
+                    "Audible did not grant this profile a download license for this book".into(),
+                ));
+            }
+        }
+
+        let license = self
+            .get_content_license(asin, quality, "Mpeg", false)
+            .await?;
+        let granted = license
+            .pointer("/license/content_license/status_code")
+            .and_then(Value::as_str)
+            == Some("Granted");
+        if !granted {
+            return Err(AudibleError::Auth(
+                "Audible did not grant this profile a download license for this book".into(),
+            ));
+        }
+        let activation = self.get_activation_bytes(false, false).await?;
+        let bytes = activation
+            .get("activation_bytes")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AudibleError::Auth("Activation bytes were not returned".into()))?;
+        Ok(("Mpeg".into(), license, DecryptKey::activation_bytes(bytes)?))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn save_book(
+        &self,
+        url: Url,
+        path: &std::path::Path,
+        minimum_bytes: Option<u64>,
+    ) -> Result<u64> {
         use std::io::Write;
         const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
         if path.try_exists()? {
@@ -2848,6 +3047,10 @@ impl AudibleClient {
         let mut response = self
             .http
             .get(url)
+            .header(
+                reqwest::header::USER_AGENT,
+                "Audible/671 CFNetwork/1240.0.4 Darwin/20.6.0",
+            )
             .timeout(Duration::from_secs(7200))
             .send()
             .await
@@ -2888,7 +3091,10 @@ impl AudibleClient {
             }
             file.write_all(&chunk)?;
         }
-        if total == 0 || length.is_some_and(|n| n != total) {
+        if total == 0
+            || length.is_some_and(|n| n != total)
+            || minimum_bytes.is_some_and(|minimum| total < minimum)
+        {
             return Err(AudibleError::InvalidInput(
                 "Incomplete audiobook download".into(),
             ));

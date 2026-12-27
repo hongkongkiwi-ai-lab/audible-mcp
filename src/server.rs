@@ -272,6 +272,24 @@ pub struct EditBooksParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DownloadAudiobookParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// Destination file path on disk (native MCP only; existing files are never overwritten).
+    pub output_path: String,
+    /// Output format: mp3 (default), m4b, m4a, flac, wav, ogg, or opus. Inferred from output_path when omitted.
+    pub format: Option<String>,
+    /// Lossy audio bitrate such as '128k' or '192k' (defaults: 128k MP3/OGG, 96k OPUS). Omit for m4b/m4a copy and lossless formats.
+    pub bitrate: Option<String>,
+    /// Audio quality: 'High' or 'Normal' (default 'High').
+    pub quality: Option<String>,
+    /// DRM type: 'auto' (default, tries AAXC/ADRM then legacy AAX/MPEG), 'Adrm', or 'Mpeg'.
+    pub drm_type: Option<String>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct DownloadAssetParams {
     /// Audible product ASIN.
     pub asin: String,
@@ -1224,6 +1242,47 @@ impl AudibleMcpServer {
                 .await
                 .map_err(to_mcp_err)?,
         )
+    }
+
+    #[tool(
+        description = "Download an owned Audible audiobook, decrypt it with the account-scoped license key/IV or activation bytes, and convert it to MP3, M4B, M4A, FLAC, WAV, OGG, or OPUS with ffmpeg. Native MCP only; writes output_path and requires ffmpeg (AUDIBLE_FFMPEG overrides PATH). Personal archiving only.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn download_audiobook(
+        &self,
+        Parameters(p): Parameters<DownloadAudiobookParams>,
+    ) -> Result<CallToolResult, McpError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = p;
+            return Err(McpError::invalid_params(
+                "Audiobook download and conversion requires native audible-mcp with ffmpeg",
+                None,
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let output = self.resolve_mcp_path(&p.output_path, false)?;
+            let client = self.resolve_client(p.profile.as_deref())?;
+            json_result(
+                client
+                    .download_audiobook(
+                        &p.asin,
+                        p.quality.as_deref().unwrap_or("High"),
+                        p.format.as_deref(),
+                        p.bitrate.as_deref(),
+                        p.drm_type.as_deref(),
+                        &output,
+                    )
+                    .await
+                    .map_err(to_mcp_err)?,
+            )
+        }
     }
 
     #[tool(
