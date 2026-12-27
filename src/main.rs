@@ -242,6 +242,44 @@ enum Commands {
         #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
         password: Option<String>,
     },
+    /// Search bookmarks, notes, and clips across your Audible library.
+    SearchNotes {
+        /// Case-insensitive text search across note/bookmark text, book title, and authors.
+        #[arg(short, long)]
+        query: Option<String>,
+        /// Optional explicit ASIN(s) to scan (omit to scan library books matching --status).
+        #[arg(long)]
+        asins: Vec<String>,
+        /// Library filter when --asins is omitted ('started', 'in_progress', 'finished', 'all').
+        #[arg(long, default_value = "started")]
+        status: String,
+        /// Optional annotation type filter ('bookmark', 'note', or 'clip').
+        #[arg(long)]
+        kind: Option<String>,
+        /// Maximum matching annotations to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Inspect reading progress across an Audible series (owned, finished, missing, and next up).
+    Series {
+        /// Audible series ASIN.
+        series_asin: String,
+        /// Max books to inspect in the series (1-50).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
     /// Download a book's unencrypted companion PDF.
     DownloadPdf {
         /// Audible product ASIN.
@@ -509,6 +547,32 @@ async fn main() -> Result<()> {
             profile,
             password,
         } => run_export_notes(&asin, output, profile.as_deref(), password.as_deref()).await,
+        Commands::SearchNotes {
+            query,
+            asins,
+            status,
+            kind,
+            limit,
+            profile,
+            password,
+        } => {
+            run_search_notes(
+                query.as_deref(),
+                &asins,
+                &status,
+                kind.as_deref(),
+                limit,
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
+        Commands::Series {
+            series_asin,
+            limit,
+            profile,
+            password,
+        } => run_series(&series_asin, limit, profile.as_deref(), password.as_deref()).await,
         Commands::DownloadPdf {
             asin,
             output,
@@ -932,6 +996,38 @@ async fn run_export_notes(
     } else {
         print!("{md}");
     }
+    Ok(())
+}
+
+async fn run_search_notes(
+    query: Option<&str>,
+    asins: &[String],
+    status: &str,
+    kind: Option<&str>,
+    limit: usize,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let explicit_asins = if asins.is_empty() { None } else { Some(asins) };
+    let res = client
+        .search_annotations(query, explicit_asins, status, kind, limit)
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+async fn run_series(
+    series_asin: &str,
+    limit: usize,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client.get_series_progress(series_asin, limit).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
 

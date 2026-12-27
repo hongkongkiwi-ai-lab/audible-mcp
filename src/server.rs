@@ -21,10 +21,12 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::{ToolCallContext, schema_for_input};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    Prompt, PromptArgument, PromptMessage, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role, ServerCapabilities,
+    ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,13 +45,18 @@ use tokio_util::sync::CancellationToken;
 use crate::auth::list_profiles_info;
 use crate::client::{
     AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest, parse_hms_to_ms,
-    validate_no_traversal,
+    validate_no_traversal, validate_path_segment,
 };
 use crate::error::AudibleError;
 use crate::player::AudioPlayerHandle;
 
 fn to_mcp_err(e: AudibleError) -> McpError {
-    McpError::internal_error(e.to_string(), None)
+    match e {
+        AudibleError::InvalidInput(msg) | AudibleError::Locale(msg) => {
+            McpError::invalid_params(msg, None)
+        }
+        other => McpError::internal_error(other.to_string(), None),
+    }
 }
 
 fn json_result(val: Value) -> Result<CallToolResult, McpError> {
@@ -403,6 +410,32 @@ pub struct BrowseChartParams {
     pub profile: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SearchAnnotationsParams {
+    /// Optional case-insensitive text query across note/bookmark text, book title, and authors.
+    pub query: Option<String>,
+    /// Optional explicit list of book ASINs to scan (up to 50). If omitted, scans library books matching `status`.
+    pub asins: Option<Vec<String>>,
+    /// Library filter when `asins` is omitted: 'started' (default: in_progress + finished), 'in_progress', 'finished', or 'all'.
+    pub status: Option<String>,
+    /// Optional filter: 'bookmark', 'note', or 'clip'.
+    pub annotation_type: Option<String>,
+    /// Maximum matching annotations to return (default 50, max 500).
+    pub limit: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetSeriesProgressParams {
+    /// Audible series ASIN.
+    pub series_asin: String,
+    /// Max books to inspect in the series (1-50, default 50).
+    pub limit: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
 // --- Bookmark Write & Local DRM-Free Audio Player Parameter Schemas ---
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -650,6 +683,71 @@ impl AudibleMcpServer {
             .annotate(call_annotations),
         ]
     }
+
+    fn builtin_prompts() -> Vec<Prompt> {
+        vec![
+            Prompt::new(
+                "continue_listening",
+                Some("Check in-progress Audible books and Whispersync positions to summarize where you left off and what to resume."),
+                Some(vec![
+                    PromptArgument::new("profile")
+                        .with_title("Profile")
+                        .with_description("Optional Audible profile name from ~/.audible/config.toml")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Continue Listening"),
+            Prompt::new(
+                "study_notes",
+                Some("Export and synthesize bookmarks, notes, clips, and chapter structure for an Audible book into structured study notes."),
+                Some(vec![
+                    PromptArgument::new("asin")
+                        .with_title("Book ASIN")
+                        .with_description("Audible ASIN of the book")
+                        .with_required(true),
+                    PromptArgument::new("focus")
+                        .with_title("Focus Topic")
+                        .with_description("Optional theme or question to focus the notes around")
+                        .with_required(false),
+                    PromptArgument::new("profile")
+                        .with_title("Profile")
+                        .with_description("Optional Audible profile name")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Book Study Notes"),
+            Prompt::new(
+                "series_roadmap",
+                Some("Cross-reference an Audible series against your library and Whispersync progress to show finished, in-progress, unstarted, and missing books in order."),
+                Some(vec![
+                    PromptArgument::new("series_asin")
+                        .with_title("Series ASIN")
+                        .with_description("Audible series ASIN")
+                        .with_required(true),
+                    PromptArgument::new("profile")
+                        .with_title("Profile")
+                        .with_description("Optional Audible profile name")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Series Listening Roadmap"),
+            Prompt::new(
+                "next_listen",
+                Some("Recommend the best next audiobook to listen to based on your unfinished library backlog, active series, and recent listening history."),
+                Some(vec![
+                    PromptArgument::new("mood")
+                        .with_title("Mood or Genre")
+                        .with_description("Optional mood, genre, or maximum length preference")
+                        .with_required(false),
+                    PromptArgument::new("profile")
+                        .with_title("Profile")
+                        .with_description("Optional Audible profile name")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Recommend Next Listen"),
+        ]
+    }
 }
 
 /// Validate a file path supplied to an MCP tool.
@@ -885,6 +983,33 @@ impl AudibleMcpServer {
         let client = self.resolve_client(p.profile.as_deref())?;
         let res = client
             .get_book_annotations(&p.asin)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Search bookmarks, notes, and clips across multiple books in your Audible library (or an explicit list of ASINs) via FionaCDE Sidecar.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn search_annotations(
+        &self,
+        Parameters(p): Parameters<SearchAnnotationsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .search_annotations(
+                p.query.as_deref(),
+                p.asins.as_deref(),
+                p.status.as_deref().unwrap_or("started"),
+                p.annotation_type.as_deref(),
+                p.limit.unwrap_or(50),
+            )
             .await
             .map_err(to_mcp_err)?;
         json_result(res)
@@ -2038,6 +2163,27 @@ impl AudibleMcpServer {
     }
 
     #[tool(
+        description = "Cross-reference an Audible series against your owned library and Whispersync positions to show completion status, missing books, and the next book in sequence.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn get_series_progress(
+        &self,
+        Parameters(p): Parameters<GetSeriesProgressParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_series_progress(&p.series_asin, p.limit.unwrap_or(50))
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
         description = "Browse Audible bestsellers, optionally filtered by category ID.",
         annotations(
             read_only_hint = true,
@@ -2131,6 +2277,7 @@ impl ServerHandler for AudibleMcpServer {
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
+                .enable_prompts()
                 .build(),
         )
         .with_server_info(Implementation::new(
@@ -2175,31 +2322,55 @@ impl ServerHandler for AudibleMcpServer {
                         .transpose()
                         .map_err(|e| McpError::invalid_params(e.to_string(), None))?
                         .unwrap_or_default();
-                    let q = params.query.as_deref().map(|s| s.to_ascii_lowercase());
-                    let all_tools = self.tool_router.list_all();
-                    let matches: Vec<Value> = all_tools
-                        .iter()
-                        .filter(|t| {
-                            if let Some(ref ql) = q {
-                                let name_match = t.name.to_ascii_lowercase().contains(ql);
-                                let desc_match = t
-                                    .description
-                                    .as_deref()
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase()
-                                    .contains(ql);
-                                name_match || desc_match
-                            } else {
-                                true
-                            }
+                    let tokens: Vec<String> = params
+                        .query
+                        .as_deref()
+                        .map(|s| {
+                            s.split_whitespace()
+                                .filter(|t| !t.is_empty())
+                                .map(str::to_ascii_lowercase)
+                                .collect()
                         })
-                        .map(|t| {
-                            json!({
-                                "name": t.name,
-                                "description": t.description,
-                            })
+                        .unwrap_or_default();
+                    let all_tools = self.tool_router.list_all();
+                    let mut scored_matches: Vec<(u8, Value)> = all_tools
+                        .iter()
+                        .filter_map(|t| {
+                            let name_lower = t.name.to_ascii_lowercase();
+                            let desc_lower = t
+                                .description
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if !tokens.is_empty()
+                                && !tokens.iter().all(|tok| {
+                                    name_lower.contains(tok) || desc_lower.contains(tok)
+                                })
+                            {
+                                return None;
+                            }
+                            let score = if tokens.is_empty() {
+                                1
+                            } else if tokens.len() == 1 && name_lower == tokens[0] {
+                                4
+                            } else if tokens.iter().all(|tok| name_lower.contains(tok)) {
+                                3
+                            } else {
+                                2
+                            };
+                            Some((
+                                score,
+                                json!({
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "read_only": t.annotations.as_ref().and_then(|a| a.read_only_hint),
+                                    "destructive": t.annotations.as_ref().and_then(|a| a.destructive_hint),
+                                }),
+                            ))
                         })
                         .collect();
+                    scored_matches.sort_by_key(|b| std::cmp::Reverse(b.0));
+                    let matches: Vec<Value> = scored_matches.into_iter().map(|(_, v)| v).collect();
                     let res = json_result(json!({
                         "total_tools": all_tools.len(),
                         "matched": matches.len(),
@@ -2221,6 +2392,7 @@ impl ServerHandler for AudibleMcpServer {
                     let res = json_result(json!({
                         "name": tool.name,
                         "description": tool.description,
+                        "annotations": tool.annotations,
                         "input_schema": tool.schema_as_json_value(),
                     }))?;
                     return Ok(res.into());
@@ -2272,6 +2444,46 @@ impl ServerHandler for AudibleMcpServer {
             summary,
             whispersync,
         ]))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let templates = vec![
+            ResourceTemplate::new("audible://book/{asin}", "Audible Book Details")
+                .with_title("Audible Book Metadata")
+                .with_description(
+                    "Full metadata for an Audible book by ASIN (library or catalog), including chapters and annotations when owned.",
+                )
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("audible://book/{asin}/chapters", "Audible Book Chapters")
+                .with_title("Audible Book Chapters")
+                .with_description(
+                    "Chapter list, start offsets, durations, ACR, and last listening position for an owned Audible book.",
+                )
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("audible://book/{asin}/annotations", "Audible Book Annotations")
+                .with_title("Audible Book Annotations")
+                .with_description(
+                    "Bookmarks, notes, clips, and Sidecar last position heard for an owned Audible book.",
+                )
+                .with_mime_type("application/json"),
+            ResourceTemplate::new("audible://book/{asin}/notes.md", "Audible Book Markdown Notes")
+                .with_title("Audible Book Notes (Markdown)")
+                .with_description(
+                    "Formatted Markdown export of a book's bookmarks, notes, and clips with timestamps and chapter headings.",
+                )
+                .with_mime_type("text/markdown"),
+            ResourceTemplate::new("audible://series/{asin}/progress", "Audible Series Progress")
+                .with_title("Audible Series Listening Roadmap")
+                .with_description(
+                    "Series books in sequence order cross-referenced with your library, Whispersync positions, and next book up.",
+                )
+                .with_mime_type("application/json"),
+        ];
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
     }
 
     async fn read_resource(
@@ -2342,8 +2554,173 @@ impl ServerHandler for AudibleMcpServer {
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri)]).into())
             }
-            other => Err(McpError::resource_not_found(
-                format!("Unknown resource URI: {other}"),
+            other => {
+                if let Some(rest) = uri.strip_prefix("audible://book/") {
+                    let client = self.resolve_client(None)?;
+                    if let Some(raw_asin) = rest.strip_suffix("/chapters") {
+                        let asin = validate_path_segment(raw_asin, "asin").map_err(to_mcp_err)?;
+                        let val = client.get_book_chapters(asin).await.map_err(to_mcp_err)?;
+                        let text = serde_json::to_string_pretty(&val)
+                            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                        return Ok(ReadResourceResult::new(vec![
+                            ResourceContents::text(text, uri).with_mime_type("application/json"),
+                        ])
+                        .into());
+                    }
+                    if let Some(raw_asin) = rest.strip_suffix("/annotations") {
+                        let asin = validate_path_segment(raw_asin, "asin").map_err(to_mcp_err)?;
+                        let val = client
+                            .get_book_annotations(asin)
+                            .await
+                            .map_err(to_mcp_err)?;
+                        let text = serde_json::to_string_pretty(&val)
+                            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                        return Ok(ReadResourceResult::new(vec![
+                            ResourceContents::text(text, uri).with_mime_type("application/json"),
+                        ])
+                        .into());
+                    }
+                    if let Some(raw_asin) = rest.strip_suffix("/notes.md") {
+                        let asin = validate_path_segment(raw_asin, "asin").map_err(to_mcp_err)?;
+                        let val = client
+                            .export_annotations_markdown(asin)
+                            .await
+                            .map_err(to_mcp_err)?;
+                        let md = val
+                            .get("markdown")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        return Ok(ReadResourceResult::new(vec![
+                            ResourceContents::text(md, uri).with_mime_type("text/markdown"),
+                        ])
+                        .into());
+                    }
+                    let asin = validate_path_segment(rest, "asin").map_err(to_mcp_err)?;
+                    let val = client
+                        .get_book_details(asin, true, true)
+                        .await
+                        .map_err(to_mcp_err)?;
+                    let text = serde_json::to_string_pretty(&val)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    return Ok(ReadResourceResult::new(vec![
+                        ResourceContents::text(text, uri).with_mime_type("application/json"),
+                    ])
+                    .into());
+                }
+                if let Some(rest) = uri.strip_prefix("audible://series/")
+                    && let Some(raw_asin) = rest.strip_suffix("/progress")
+                {
+                    let asin =
+                        validate_path_segment(raw_asin, "series_asin").map_err(to_mcp_err)?;
+                    let client = self.resolve_client(None)?;
+                    let val = client
+                        .get_series_progress(asin, 50)
+                        .await
+                        .map_err(to_mcp_err)?;
+                    let text = serde_json::to_string_pretty(&val)
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    return Ok(ReadResourceResult::new(vec![
+                        ResourceContents::text(text, uri).with_mime_type("application/json"),
+                    ])
+                    .into());
+                }
+                Err(McpError::resource_not_found(
+                    format!("Unknown resource URI: {other}"),
+                    None,
+                ))
+            }
+        }
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        Ok(ListPromptsResult::with_all_items(Self::builtin_prompts()))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, McpError> {
+        let args = request.arguments.unwrap_or_default();
+        let str_arg = |key: &str| -> Option<String> {
+            args.get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
+        let profile_note = str_arg("profile")
+            .map(|p| format!(" Use Audible profile `{p}`."))
+            .unwrap_or_default();
+
+        match request.name.as_str() {
+            "continue_listening" => {
+                let text = format!(
+                    "Check my in-progress Audible audiobooks and current Whispersync playback positions using `get_all_whispersync_positions` (status='in_progress') and `get_listening_history` (limit=10).{profile_note} Summarize what I am currently listening to with exact timestamps, percentage complete, and remaining runtime, and ask which book I want to resume or sync."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description(
+                            "Summarize in-progress Audible books and Whispersync locations",
+                        )
+                        .into(),
+                )
+            }
+            "study_notes" => {
+                let asin = str_arg("asin").ok_or_else(|| {
+                    McpError::invalid_params("Missing required prompt argument: 'asin'", None)
+                })?;
+                let asin = validate_path_segment(&asin, "asin").map_err(to_mcp_err)?;
+                let focus_note = str_arg("focus")
+                    .map(|f| format!(" Focus especially on: {f}."))
+                    .unwrap_or_default();
+                let text = format!(
+                    "Fetch my bookmarks, notes, clips, and chapter structure for Audible ASIN `{asin}` using `export_annotations_markdown` and `get_book_details` (include_chapters=true).{profile_note}{focus_note} Organize the annotations chronologically by chapter into clean, structured study notes with key takeaways and exact timestamps."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description(format!("Structured study notes for Audible book {asin}"))
+                        .into(),
+                )
+            }
+            "series_roadmap" => {
+                let series_asin = str_arg("series_asin").ok_or_else(|| {
+                    McpError::invalid_params(
+                        "Missing required prompt argument: 'series_asin'",
+                        None,
+                    )
+                })?;
+                let series_asin =
+                    validate_path_segment(&series_asin, "series_asin").map_err(to_mcp_err)?;
+                let text = format!(
+                    "Call `get_series_progress` for series ASIN `{series_asin}`.{profile_note} Present a complete reading-order roadmap showing which books I have finished, which are in progress (with Whispersync timestamp), which are owned/unstarted, and which titles are missing from my library, highlighting the next recommended book in sequence."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description(format!("Series listening roadmap for {series_asin}"))
+                        .into(),
+                )
+            }
+            "next_listen" => {
+                let mood_note = str_arg("mood")
+                    .map(|m| format!(" Preference/mood: {m}."))
+                    .unwrap_or_default();
+                let text = format!(
+                    "Help me pick my next Audible listen.{profile_note}{mood_note} Inspect my unstarted and in-progress library books (`get_library`), recent listening history (`get_listening_history`), and personalized recommendations (`get_recommendations`), then propose 3-5 top picks with runtime, narrator, and why each fits."
+                );
+                Ok(
+                    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
+                        .with_description("Recommend the next Audible book to listen to")
+                        .into(),
+                )
+            }
+            other => Err(McpError::invalid_params(
+                format!("Unknown prompt: '{other}'"),
                 None,
             )),
         }

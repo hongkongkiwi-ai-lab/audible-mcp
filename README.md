@@ -4,7 +4,7 @@
 
 **Pick up where you left off in Audible. Check listening positions, search your library and export bookmarks and notes to Markdown.**
 
-[Install](#installation) · [Sign in](#quick-start) · [Purchases](#purchasing-safety) · [Resources](#mcp-resources-3)
+[Install](#installation) · [Sign in](#quick-start) · [Purchases](#purchasing-safety) · [Resources & Prompts](#mcp-resources-templates--prompts)
 
 After signing in, list the positions of your in-progress books. Replace the sample ASIN with one from your library to save its annotations.
 
@@ -19,13 +19,20 @@ The client implements Audible's internal API, RSA-SHA256 ADP request signing, OA
 
 ## Features
 
-- **MCP tools** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete & Markdown export, unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
-- **3 MCP Resources**: `audible://profiles`, `audible://library/summary`, and `audible://whispersync`.
+- **60 MCP Tools (with full MCP `ToolAnnotations`)** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete, cross-library annotation search (`search_annotations`), Markdown export, series listening roadmaps (`get_series_progress`), unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
+- **MCP Resources, Resource Templates & Prompts**:
+  - **3 Static Resources**: `audible://profiles`, `audible://library/summary`, and `audible://whispersync`.
+  - **5 Dynamic Resource Templates**: `audible://book/{asin}`, `audible://book/{asin}/chapters`, `audible://book/{asin}/annotations`, `audible://book/{asin}/notes.md`, and `audible://series/{asin}/progress`.
+  - **4 Built-in MCP Prompts**: `continue_listening`, `study_notes`, `series_roadmap`, and `next_listen`.
 - **Lazy Loading Mode (`--lazy` / `AUDIBLE_MCP_LAZY=1`)**:
-  - **Lazy Client Cache**: Zero auth file I/O or network calls at server startup; clients are lazily decrypted and cached per profile on first tool call.
-  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke the Audible tools on demand.
-- **Stdio & Streamable HTTP** transports (`--transport stdio` or `--transport http` / `streamable-http`), with `GET /health` and optional Bearer token authentication (`--bearer-token` / `AUDIBLE_MCP_AUTH_TOKEN`).
-- **Drop-in `audible-cli` compatibility**: Reads existing `~/.audible/config.toml` profiles and plaintext, `json`-encrypted, or `bytes`-encrypted auth files, plus built-in `auth`, `logout`/`deregister`, `encrypt`, `decrypt`, and `doctor` CLI subcommands.
+  - **Lazy Client Cache**: Zero auth file I/O or network calls at server startup; clients are lazily decrypted and cached per profile on first tool call (and cached across requests per Worker isolate on WASM).
+  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools` with multi-word tokenized ranking, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke the Audible tools on demand.
+- **Resilience & Security Hardening**:
+  - A 30-second library cache per client for the most recent sort order with automatic mutation invalidation, bounded pagination, and concurrent podcast/annotation batching.
+  - Native clients use bounded retries with `Retry-After` support on transient `429` / `502` / `503` / `504` responses for idempotent `GET` requests.
+  - Strict ASIN / collection ID path-segment validation, URL-decoded purchasing blocklists, SSRF & size-capped streaming protection on asset downloads, atomic `0600` credential/config writes, and constant-time API key comparisons.
+- **Stdio & Streamable HTTP** transports (`--transport stdio` or `--transport http` / `streamable-http`), with `GET /health`, graceful shutdown, and optional API key / Bearer token authentication (`--api-key` / `MCP_API_KEY`).
+- **Drop-in `audible-cli` compatibility**: Reads existing `~/.audible/config.toml` profiles and plaintext, `json`-encrypted, or `bytes`-encrypted auth files, plus built-in `auth`, `logout`/`deregister`, `encrypt`, `decrypt`, `doctor`, `sync`, `export-notes`, `search-notes`, and `series` CLI subcommands.
 
 ## Installation
 
@@ -93,6 +100,12 @@ audible-mcp sync --all --status in_progress
 # Export bookmarks, notes, and clips to Markdown
 audible-mcp export-notes B002V5BI6O -o notes.md
 
+# Search bookmarks, notes, and clips across your entire library
+audible-mcp search-notes --query "mind-killer" --kind note
+
+# View your complete listening roadmap & Whispersync progress across a book series
+audible-mcp series B005NAU0G0
+
 # Download unencrypted companion PDF or cover artwork
 audible-mcp download-pdf B002V5BI6O -o guide.pdf
 audible-mcp download-cover B002V5BI6O -o cover.jpg
@@ -120,7 +133,7 @@ Add to Claude Desktop, Cursor, or any MCP host:
 }
 ```
 
-Enable lazy tool loading (3 meta-tools instead of 59 full schemas):
+Enable lazy tool loading (3 meta-tools instead of 60 full schemas):
 
 ```json
 {
@@ -244,26 +257,42 @@ npm run build:wasm
 npm run deploy
 ```
 
-## Available MCP Tools
+## Available MCP Tools (60)
+
+Every tool includes MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP hosts can enforce read-only / confirmation policies accurately.
 
 | Category | Tools |
 |---|---|
 | **Whispersync & Cross-App Sync** | `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions` |
 | **Local DRM-Free Audio Player** | `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status` |
-| **Library, Bookmarks & Non-DRM Assets** | `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
+| **Library, Bookmarks & Non-DRM Assets** | `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
 | **Listening History & Stats** | `get_listening_history`, `get_listening_stats`, `get_badges` |
-| **Catalog & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
+| **Catalog, Series & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_series_progress`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
 | **Wishlist** | `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist` |
 | **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection` |
 | **Account, Auth & Raw API (Read-Only)** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
 
-When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 58 tools above.
+When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 60 tools above.
 
-## MCP Resources (3)
+## MCP Resources, Templates & Prompts
 
+### Static Resources (3)
 - `audible://profiles` — Configured Audible profiles, auth file formats, and environment status (no secrets)
 - `audible://library/summary` — Total, finished, in-progress, and unstarted book counts
 - `audible://whispersync` — Current Whispersync playback locations for in-progress books
+
+### Resource Templates (5)
+- `audible://book/{asin}` (`application/json`) — Full book metadata (library or catalog), including chapters and annotations if owned
+- `audible://book/{asin}/chapters` (`application/json`) — Chapter list, start offsets, durations, ACR, and last listening position
+- `audible://book/{asin}/annotations` (`application/json`) — Bookmarks, notes, clips, and Sidecar playback position
+- `audible://book/{asin}/notes.md` (`text/markdown`) — Formatted Markdown export of bookmarks, notes, and clips with chapter context
+- `audible://series/{asin}/progress` (`application/json`) — Series books in reading order cross-referenced with your library and Whispersync progress
+
+### Built-in Prompts (4)
+- `continue_listening` (`profile?`) — Summarize in-progress books with Whispersync timestamps and remaining runtime
+- `study_notes` (`asin`, `focus?`, `profile?`) — Synthesize a book's bookmarks, notes, clips, and chapters into structured study notes
+- `series_roadmap` (`series_asin`, `profile?`) — Build a complete reading-order roadmap showing finished, in-progress, unstarted, and missing books
+- `next_listen` (`mood?`, `profile?`) — Recommend the best next audiobook from your backlog, active series, and recommendations
 
 ## Development & Tests
 

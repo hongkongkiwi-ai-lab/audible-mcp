@@ -166,12 +166,7 @@ impl Authenticator {
                 encrypt_auth_bytes(&plaintext, pwd)?
             }
         };
-        std::fs::write(path, bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_private_file_atomic(path, &bytes)?;
         Ok(())
     }
 
@@ -198,8 +193,16 @@ impl Authenticator {
 
     pub fn is_access_token_expired(&self) -> bool {
         match self.data.expires {
-            Some(exp) => (Utc::now().timestamp() as f64) >= (exp - 60.0),
-            None => true,
+            Some(exp) if exp.is_finite() => {
+                // Normalize millisecond epoch timestamps (> year 33658 in seconds) to seconds.
+                let exp_secs = if exp > 1_000_000_000_000.0 {
+                    exp / 1000.0
+                } else {
+                    exp
+                };
+                (Utc::now().timestamp() as f64) >= (exp_secs - 60.0)
+            }
+            _ => true,
         }
     }
 
@@ -361,6 +364,53 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Atomically write a sensitive file (creating it with `0600` permissions on Unix before writing bytes).
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
+    }
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audible-auth");
+
+    let nonce: u64 = rand::thread_rng().r#gen();
+    let tmp_path = dir.join(format!(".{file_name}.tmp.{nonce:016x}"));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        {
+            let mut file = opts.open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 pub fn load_config_file(config_dir: &Path) -> Option<AudibleConfigFile> {
     let cfg_path = config_dir.join("config.toml");
     let raw = std::fs::read_to_string(cfg_path).ok()?;
@@ -400,7 +450,7 @@ pub fn save_profile_to_config(
     }
 
     let serialized = toml::to_string_pretty(&cfg)?;
-    std::fs::write(&cfg_path, serialized)?;
+    write_private_file_atomic(&cfg_path, serialized.as_bytes())?;
     Ok(cfg_path)
 }
 
@@ -430,7 +480,7 @@ pub fn remove_profile_from_config(config_dir: &Path, profile_name: &str) -> Resu
         }
     }
     let serialized = toml::to_string_pretty(&cfg)?;
-    std::fs::write(&cfg_path, serialized)?;
+    write_private_file_atomic(&cfg_path, serialized.as_bytes())?;
     Ok(true)
 }
 

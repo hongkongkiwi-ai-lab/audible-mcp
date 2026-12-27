@@ -1,3 +1,4 @@
+import { MAX_MCP_BODY_BYTES, readMcpBody } from "./request-body";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { accessHandler } from "./access-handler";
 import type { Env } from "./types";
@@ -39,12 +40,27 @@ const mcpApiHandler = {
       });
     }
 
+    const body = await readMcpBody(request);
+    if (body === null) {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: `Request body exceeds maximum size (${MAX_MCP_BODY_BYTES} bytes)`,
+          },
+        },
+        { status: 413 },
+      );
+    }
+
     ensureWasm();
 
-    const body = await request.text();
     const lazy =
       env.AUDIBLE_MCP_LAZY === "1" ||
-      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "true";
+      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "true" ||
+      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "yes";
 
     try {
       const responseJson = await handle_mcp_request(
@@ -63,21 +79,24 @@ const mcpApiHandler = {
         status: 200,
         headers: {
           "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
           "X-Audible-MCP-Version": server_version(),
         },
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const isParseOrInvalid = message.startsWith("Invalid JSON-RPC");
       return Response.json(
         {
           jsonrpc: "2.0",
           id: null,
           error: {
-            code: -32603,
+            code: isParseOrInvalid ? -32700 : -32603,
             message,
           },
         },
-        { status: 400 },
+        { status: isParseOrInvalid ? 400 : 500 },
       );
     }
   },

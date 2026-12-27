@@ -179,6 +179,27 @@ mod backend {
                                 reply,
                             } => {
                                 let res = (|| -> Result<PlayerStatus> {
+                                    if let Some(ms) = start_ms
+                                        && ms < 0
+                                    {
+                                        return Err(AudibleError::InvalidInput(
+                                            "start_ms cannot be negative".into(),
+                                        ));
+                                    }
+                                    if let Some(spd) = speed
+                                        && !(0.25..=4.0).contains(&spd)
+                                    {
+                                        return Err(AudibleError::InvalidInput(
+                                            "speed must be between 0.25 and 4.0".into(),
+                                        ));
+                                    }
+                                    if let Some(vol) = volume
+                                        && !(0.0..=2.0).contains(&vol)
+                                    {
+                                        return Err(AudibleError::InvalidInput(
+                                            "volume must be between 0.0 and 2.0".into(),
+                                        ));
+                                    }
                                     let valid_path = validate_drm_free_audio_path(&path)?;
                                     if device_sink.is_none() {
                                         let sink =
@@ -206,10 +227,10 @@ mod backend {
                                     let sink = device_sink.as_ref().expect("device sink open");
                                     let player = Player::connect_new(sink.mixer());
                                     if let Some(spd) = speed {
-                                        player.set_speed(spd.clamp(0.25, 4.0));
+                                        player.set_speed(spd);
                                     }
                                     if let Some(vol) = volume {
-                                        player.set_volume(vol.clamp(0.0, 2.0));
+                                        player.set_volume(vol);
                                     }
                                     player.append(decoder);
                                     if let Some(ms) = start_ms
@@ -323,10 +344,32 @@ mod backend {
             speed: Option<f32>,
             volume: Option<f32>,
         ) -> Result<PlayerStatus> {
+            if let Some(ms) = start_ms
+                && ms < 0
+            {
+                return Err(AudibleError::InvalidInput(
+                    "start_ms cannot be negative".into(),
+                ));
+            }
+            if let Some(spd) = speed
+                && !(0.25..=4.0).contains(&spd)
+            {
+                return Err(AudibleError::InvalidInput(
+                    "speed must be between 0.25 and 4.0".into(),
+                ));
+            }
+            if let Some(vol) = volume
+                && !(0.0..=2.0).contains(&vol)
+            {
+                return Err(AudibleError::InvalidInput(
+                    "volume must be between 0.0 and 2.0".into(),
+                ));
+            }
+            let valid_path = validate_drm_free_audio_path(&path)?;
             let tx = self.ensure_thread()?;
             let (reply, rx) = mpsc::sync_channel(1);
             tx.send(PlayerCommand::Play {
-                path,
+                path: valid_path,
                 asin,
                 start_ms,
                 speed,
@@ -370,6 +413,11 @@ mod backend {
         }
 
         pub fn seek(&self, position_ms: i64) -> Result<PlayerStatus> {
+            if position_ms < 0 {
+                return Err(AudibleError::InvalidInput(
+                    "position_ms cannot be negative".into(),
+                ));
+            }
             let tx = self.ensure_thread()?;
             let (reply, rx) = mpsc::sync_channel(1);
             tx.send(PlayerCommand::Seek { position_ms, reply })
@@ -380,6 +428,11 @@ mod backend {
         }
 
         pub fn set_speed(&self, speed: f32) -> Result<PlayerStatus> {
+            if !(0.25..=4.0).contains(&speed) {
+                return Err(AudibleError::InvalidInput(
+                    "speed must be between 0.25 and 4.0".into(),
+                ));
+            }
             let tx = self.ensure_thread()?;
             let (reply, rx) = mpsc::sync_channel(1);
             tx.send(PlayerCommand::SetSpeed { speed, reply })
@@ -390,6 +443,11 @@ mod backend {
         }
 
         pub fn set_volume(&self, volume: f32) -> Result<PlayerStatus> {
+            if !(0.0..=2.0).contains(&volume) {
+                return Err(AudibleError::InvalidInput(
+                    "volume must be between 0.0 and 2.0".into(),
+                ));
+            }
             let tx = self.ensure_thread()?;
             let (reply, rx) = mpsc::sync_channel(1);
             tx.send(PlayerCommand::SetVolume { volume, reply })
