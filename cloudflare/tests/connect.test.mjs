@@ -39,11 +39,14 @@ test("protected form links an Amazon device to one identity and disconnects it",
     const html = await res.text();
     cookie = res.headers.get("set-cookie")?.split(";")[0] ?? cookie;
     nonce = html.match(/name="nonce" value="([^"]+)"/)?.[1] ?? nonce;
-    return { html, status: res.status };
+    return { html, status: res.status, policy: res.headers.get("referrer-policy") };
   };
   assert.equal((await post("start", { market:"us" }, "https://other.example")).status, 403);
   assert.equal((await post("start", { nonce:"wrong", market:"us" })).status, 403);
+  assert.equal((await post("start", { market:"us" }, "null")).status, 403);
   const start = await post("start", { market:"us" });
+  assert.equal(start.policy, "strict-origin");
+  assert.match(start.html, /rel="noreferrer noopener"/);
   assert.match(start.html, /www.amazon.com\/ap\/signin/);
   assert.doesNotMatch(start.html, /code_verifier/);
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -104,6 +107,7 @@ test("Google callback exchanges the code without following redirects and verifie
   const callback = () => accessHandler.request("https://example.org/callback?code=test-code&state="+state, {headers:{cookie}}, env);
   const response = await callback();
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get("referrer-policy"), "strict-origin");
   assert.match(await response.text(), /Connect Audible/);
   email = "another@example.org";
   assert.equal((await callback()).status, 403);

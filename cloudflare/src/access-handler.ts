@@ -247,7 +247,8 @@ async function showAccount(c: AppContext, session: AccountSession, notice = "") 
   if (token.length > 3900) return c.text("Authorization request too large", 400);
   setSession(c, token);
   c.header("Cache-Control", "no-store");
-  c.header("Referrer-Policy", "no-referrer");
+  // Preserve Origin on form POSTs without sending the OAuth callback query.
+  c.header("Referrer-Policy", "strict-origin");
   c.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'");
   return c.html(html`<!doctype html><html lang="en"><head><meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
