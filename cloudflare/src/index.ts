@@ -1,3 +1,6 @@
+import { codeRequest } from "./code";
+import { mode } from "./context";
+import { sha256Base64Url } from "./seal";
 export { ProfileStore } from "./profile-store";
 import { acceptsIdentity } from "./identity.ts";
 import { MAX_MCP_BODY_BYTES, readMcpBody } from "./request-body";
@@ -47,10 +50,7 @@ const mcpApiHandler = {
 
     ensureWasm();
 
-    const lazy =
-      env.AUDIBLE_MCP_LAZY === "1" ||
-      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "true" ||
-      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "yes";
+    const selected = mode(env, request.url);
 
     try {
       const sub = (ctx.props as Partial<AuthProps>)?.sub;
@@ -62,13 +62,16 @@ const mcpApiHandler = {
         return Response.json({ error: "Link Audible at /connect and authorize your MCP client again." },
           { status: 403, headers: { "Cache-Control": "no-store" } });
       }
-      const responseJson = await handle_mcp_request(
-        body,
-        account ? JSON.stringify(account) : env.AUDIBLE_AUTH_JSON,
+      const auth = account ? JSON.stringify(account) : env.AUDIBLE_AUTH_JSON;
+      const dispatch = (input: string) => handle_mcp_request(
+        input, auth,
         account ? undefined : env.AUDIBLE_AUTH_PASSWORD,
         account ? undefined : env.AUDIBLE_LOCALE,
-        lazy,
+        selected === "lazy",
       );
+      const responseJson = selected === "code"
+        ? await codeRequest(body, env, await sha256Base64Url(JSON.stringify([sub, auth, env.AUDIBLE_LOCALE])), dispatch)
+        : await dispatch(body);
 
       if (responseJson === undefined || responseJson === null) {
         return new Response(null, { status: 202 });

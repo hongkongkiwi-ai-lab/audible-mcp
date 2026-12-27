@@ -1,0 +1,1 @@
+{"name":"audible-test","main":"sandbox-worker.ts","compatibility_date":"2026-01-01","worker_loaders":[{"binding":"LOADER"}],"kv_namespaces":[{"binding":"OAUTH_KV","id":"test"}],"vars":{"COOKIE_ENCRYPTION_KEY":"test-only"}}

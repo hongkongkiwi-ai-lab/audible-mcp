@@ -1,3 +1,4 @@
+import { mode } from "./context.ts";
 import { acceptsIdentity, identity } from "./identity.ts";
 import { bodyLimit } from "hono/body-limit";
 import { html } from "hono/html";
@@ -49,6 +50,7 @@ app.get("/", (c) => {
     audible_auth_mode: c.env.AUDIBLE_AUTH_JSON ? "shared" : "per-user",
     audible_auth_configured: Boolean(c.env.AUDIBLE_AUTH_JSON),
     purchasing_tools: "disabled",
+    mcp_mode: mode(c.env, c.req.url),
   });
 });
 
