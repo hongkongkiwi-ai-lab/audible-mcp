@@ -31,6 +31,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - name: Verify the optional library feature against mock endpoints
+        run: cargo test --locked --features purchasing --test audible_mcp_tests test_extended_audible_api_endpoints_with_wiremock
       - name: Verify headless build (--no-default-features)
         run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Verify Cloudflare Workers WASM build (wasm32-unknown-unknown)

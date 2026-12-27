@@ -95,6 +95,18 @@ impl Transport<RoleServer> for OneShotTransport {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct WorkerAccounts {
+    primary_profile: String,
+    worker_profiles: Vec<WorkerProfile>,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkerProfile {
+    name: String,
+    auth: String,
+}
+
 fn build_server(
     auth_json: Option<String>,
     auth_password: Option<String>,
@@ -107,6 +119,28 @@ fn build_server(
     let Some(raw) = raw else {
         return Ok(AudibleMcpServer::new().with_lazy(lazy));
     };
+
+    if let Ok(linked) = serde_json::from_str::<WorkerAccounts>(&raw) {
+        let mut clients = Vec::with_capacity(linked.worker_profiles.len());
+        for profile in linked.worker_profiles {
+            let auth = Authenticator::from_bytes(profile.auth.as_bytes(), None, None)
+                .map_err(|_| "Invalid linked profile")?;
+            let country = auth.locale.country_code.clone();
+            let resolved = ResolvedAuthConfig {
+                source: "worker:linked".into(),
+                auth_file: std::path::PathBuf::from("<worker:linked>"),
+                profile: Some(profile.name.clone()),
+                locale: Some(country.clone()),
+            };
+            let client = AudibleClient::from_authenticator(auth, Some(&resolved))
+                .map_err(|_| "Unable to initialize linked profile")?;
+            clients.push((profile.name, country, client));
+        }
+        return Ok(
+            AudibleMcpServer::with_worker_profiles(linked.primary_profile, clients)?
+                .with_lazy(lazy),
+        );
+    }
 
     let decoded_bytes = if raw.starts_with('{') {
         raw.into_bytes()
@@ -128,10 +162,14 @@ fn build_server(
         locale: loc.or_else(|| auth.data.locale_code.clone()),
     };
 
+    let country = auth.locale.country_code.clone();
     let client = AudibleClient::from_authenticator(auth, Some(&resolved))
         .map_err(|e| format!("Failed to initialize AudibleClient: {e}"))?;
-
-    Ok(AudibleMcpServer::with_client(client).with_lazy(lazy))
+    Ok(AudibleMcpServer::with_worker_profiles(
+        country.clone(),
+        vec![(country.clone(), country, client)],
+    )?
+    .with_lazy(lazy))
 }
 
 thread_local! {

@@ -1,10 +1,11 @@
+export { ProfileStore } from "./profile-store";
 import { acceptsIdentity } from "./identity.ts";
 import { MAX_MCP_BODY_BYTES, readMcpBody } from "./request-body";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { accessHandler } from "./access-handler";
 import type { Env } from "./types";
 import { ensureWasm, handle_mcp_request, server_version } from "./runtime";
-import { readAccount } from "./account";
+import { authorizedAccounts, readAccounts } from "./account";
 import type { AuthProps } from "./types";
 
 const mcpApiHandler = {
@@ -54,14 +55,16 @@ const mcpApiHandler = {
     try {
       const sub = (ctx.props as Partial<AuthProps>)?.sub;
       if (!sub || !acceptsIdentity(env, ctx.props as Partial<AuthProps>)) return new Response("Missing identity", { status: 403 });
-      const account = env.AUDIBLE_AUTH_JSON ? null : await readAccount(env, sub);
+      const account = env.AUDIBLE_AUTH_JSON ? null : authorizedAccounts(
+        await readAccounts(env, sub), (ctx.props as AuthProps).allProfiles === true,
+      );
       if (!account && !env.AUDIBLE_AUTH_JSON) {
-        return Response.json({ error: "Connect Audible at /connect and retry in one minute." },
+        return Response.json({ error: "Link Audible at /connect and authorize your MCP client again." },
           { status: 403, headers: { "Cache-Control": "no-store" } });
       }
       const responseJson = await handle_mcp_request(
         body,
-        account ?? env.AUDIBLE_AUTH_JSON,
+        account ? JSON.stringify(account) : env.AUDIBLE_AUTH_JSON,
         account ? undefined : env.AUDIBLE_AUTH_PASSWORD,
         account ? undefined : env.AUDIBLE_LOCALE,
         lazy,

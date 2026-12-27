@@ -71,7 +71,7 @@ fn json_result(val: Value) -> Result<CallToolResult, McpError> {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ProfileOnlyParams {
-    /// Optional audible profile name from config.toml.
+    /// Optional profile name from list_profiles. Omit for the default.
     pub profile: Option<String>,
 }
 
@@ -313,14 +313,64 @@ pub struct CollectionItemsMutationParams {
 pub struct RawApiRequestParams {
     /// Relative API path (e.g. 'library', '1.0/stats/aggregates', 'catalog/products/B002V5BI6O').
     pub path: String,
-    /// HTTP method: 'GET', 'POST', 'PUT', or 'DELETE' (default 'GET').
+    /// Only GET is supported.
     pub method: Option<String>,
     /// Optional query parameters map.
     pub params: Option<HashMap<String, String>>,
-    /// Optional JSON request body for POST/PUT.
+    #[schemars(skip)]
     pub body: Option<Value>,
     /// Optional audible profile name.
     pub profile: Option<String>,
+}
+
+// Never forward arbitrary operation names, embedded queries or method overrides.
+fn validate_mcp_read(p: &RawApiRequestParams) -> Result<(), &'static str> {
+    let path = p.path.strip_prefix('/').unwrap_or(&p.path);
+    let path = path.strip_prefix("1.0/").unwrap_or(path);
+    let allowed_path = matches!(
+        path,
+        "library"
+            | "catalog/products"
+            | "stats/aggregates"
+            | "wishlist"
+            | "collections"
+            | "orders"
+            | "account/credits"
+    ) || ["catalog/products/", "library/"].iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|asin| asin.len() == 10 && asin.bytes().all(|c| c.is_ascii_alphanumeric()))
+    });
+    let safe_query = p.params.iter().flat_map(|m| m.keys()).all(|key| {
+        matches!(
+            key.as_str(),
+            "page"
+                | "num_results"
+                | "response_groups"
+                | "sort_by"
+                | "keywords"
+                | "title"
+                | "author"
+                | "narrator"
+                | "asins"
+                | "asin"
+                | "start_date"
+                | "end_date"
+                | "limit"
+                | "offset"
+        )
+    });
+    if !allowed_path
+        || !safe_query
+        || p.body.is_some()
+        || !p
+            .method
+            .as_deref()
+            .unwrap_or("GET")
+            .eq_ignore_ascii_case("GET")
+    {
+        return Err("Only approved read-only GET endpoints and query fields are available in MCP");
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -554,6 +604,8 @@ pub struct AudibleMcpServer {
     tool_router: ToolRouter<Self>,
     /// Optional fixed client override (used in integration tests with wiremock).
     fixed_client: Option<Arc<AudibleClient>>,
+    /// Worker profiles are isolated from local files and environment configuration.
+    worker_profiles: Option<Arc<Value>>,
     /// Lazily populated cache of AudibleClient instances keyed by profile name ("" = default).
     client_cache: Arc<RwLock<HashMap<String, Arc<AudibleClient>>>>,
     /// Local DRM-free audio player handle (lazy audio device init).
@@ -577,6 +629,7 @@ impl AudibleMcpServer {
         Self {
             tool_router: Self::tool_router(),
             fixed_client: None,
+            worker_profiles: None,
             client_cache: Arc::new(RwLock::new(HashMap::new())),
             player: AudioPlayerHandle::new(),
             lazy: false,
@@ -589,12 +642,50 @@ impl AudibleMcpServer {
         Self {
             tool_router: Self::tool_router(),
             fixed_client: Some(Arc::new(client)),
+            worker_profiles: None,
             client_cache: Arc::new(RwLock::new(HashMap::new())),
             player: AudioPlayerHandle::new(),
             lazy: false,
             http_mode: false,
             allowed_dir: None,
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn with_worker_profiles(
+        primary: String,
+        accounts: Vec<(String, String, AudibleClient)>,
+    ) -> Result<Self, String> {
+        let mut clients = HashMap::new();
+        let mut profiles = Vec::new();
+        for (name, country, client) in accounts {
+            if name.is_empty() || clients.contains_key(&name) {
+                return Err("Invalid or duplicate profile".into());
+            }
+            profiles.push(
+                json!({"name": name, "country_code": country, "is_primary": name == primary}),
+            );
+            clients.insert(name, Arc::new(client));
+        }
+        let default = clients
+            .get(&primary)
+            .ok_or("Missing default profile")?
+            .clone();
+        clients.insert(String::new(), default);
+        Ok(Self {
+            worker_profiles: Some(Arc::new(
+                json!({"primary_profile": primary, "profiles": profiles}),
+            )),
+            client_cache: Arc::new(RwLock::new(clients)),
+            ..Self::new()
+        })
+    }
+
+    fn profiles_info(&self) -> Value {
+        self.worker_profiles
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(list_profiles_info)
     }
 
     pub fn with_lazy(mut self, lazy: bool) -> Self {
@@ -628,12 +719,21 @@ impl AudibleMcpServer {
         if let Some(c) = &self.fixed_client {
             return Ok(Arc::clone(c));
         }
+        if self.worker_profiles.is_some() && profile == Some("") {
+            return Err(McpError::invalid_params("Empty Audible profile", None));
+        }
         let key = profile.unwrap_or("").to_string();
         {
             let cache = self.client_cache.read().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = cache.get(&key) {
                 return Ok(Arc::clone(cached));
             }
+        }
+        if self.worker_profiles.is_some() {
+            return Err(McpError::invalid_params(
+                "Unknown Audible profile. Use list_profiles.",
+                None,
+            ));
         }
         let client = Arc::new(AudibleClient::from_env_or_profile(profile).map_err(to_mcp_err)?);
         let mut cache = self.client_cache.write().unwrap_or_else(|e| e.into_inner());
@@ -692,7 +792,7 @@ impl AudibleMcpServer {
                 Some(vec![
                     PromptArgument::new("profile")
                         .with_title("Profile")
-                        .with_description("Optional Audible profile name from ~/.audible/config.toml")
+                        .with_description("Optional Audible profile name from list_profiles")
                         .with_required(false),
                 ]),
             )
@@ -863,7 +963,7 @@ impl AudibleMcpServer {
     // --- Account & Profiles ---
 
     #[tool(
-        description = "List configured Audible profiles (~/.audible/config.toml) and auth environment variables without exposing secrets.",
+        description = "List available Audible profile names, marketplaces and the default profile without exposing credentials.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -872,7 +972,7 @@ impl AudibleMcpServer {
         )
     )]
     async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
-        json_result(list_profiles_info())
+        json_result(self.profiles_info())
     }
 
     #[tool(
@@ -2236,7 +2336,7 @@ impl AudibleMcpServer {
     // --- Power-user Raw API Escape Hatch ---
 
     #[tool(
-        description = "Call any read-only (GET) Audible API endpoint directly with automatic ADP request signing. Mutating/purchasing methods are disabled in MCP.",
+        description = "Read library, catalog/products, stats/aggregates, wishlist, collections, orders, or account/credits using GET. Supply query fields separately in params.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -2248,15 +2348,7 @@ impl AudibleMcpServer {
         &self,
         Parameters(p): Parameters<RawApiRequestParams>,
     ) -> Result<CallToolResult, McpError> {
-        let method = p.method.as_deref().unwrap_or("GET");
-        if !method.trim().eq_ignore_ascii_case("GET") {
-            return Err(McpError::invalid_params(
-                format!(
-                    "audible_api_request in MCP is read-only (GET only) to prevent unintended purchases or account mutations; got '{method}'."
-                ),
-                None,
-            ));
-        }
+        validate_mcp_read(&p).map_err(|message| McpError::invalid_params(message, None))?;
         let client = self.resolve_client(p.profile.as_deref())?;
         let res = client
             .raw_api_request(&p.path, "GET", p.params.as_ref(), None)
@@ -2423,9 +2515,7 @@ impl ServerHandler for AudibleMcpServer {
     ) -> Result<ListResourcesResult, McpError> {
         let profiles = Resource::new("audible://profiles", "Audible Profiles")
             .with_title("Configured Audible Profiles")
-            .with_description(
-                "Configured Audible profiles (~/.audible/config.toml) and auth env status.",
-            )
+            .with_description("Available Audible profiles and their marketplaces.")
             .with_mime_type("application/json");
         let summary = Resource::new("audible://library/summary", "Library Summary")
             .with_title("Audible Library Summary")
@@ -2494,7 +2584,7 @@ impl ServerHandler for AudibleMcpServer {
         let uri = request.uri.as_str();
         match uri {
             "audible://profiles" => {
-                let text = serde_json::to_string_pretty(&list_profiles_info())
+                let text = serde_json::to_string_pretty(&self.profiles_info())
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri)]).into())
             }

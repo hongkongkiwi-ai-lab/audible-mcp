@@ -569,9 +569,15 @@ pub fn resolve_auth_config(profile: Option<&str>) -> Result<ResolvedAuthConfig> 
                 source: "config.toml".into(),
                 auth_file: path,
                 profile: Some(sel),
-                locale: env_locale.or_else(|| entry.country_code.clone()),
+                locale: entry.country_code.clone().or(env_locale),
             });
         }
+    }
+
+    if target_profile.is_some() {
+        return Err(AudibleError::Auth(
+            "Named Audible profile not configured".into(),
+        ));
     }
 
     // 3. Fallback default ~/.audible/audible.json

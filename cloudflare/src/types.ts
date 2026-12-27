@@ -1,6 +1,8 @@
+import type { ProfileStore } from "./profile-store";
 import type { OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 
 export interface AuthProps extends Record<string, unknown> {
+  allProfiles?: boolean;
   provider?: "google";
   sub: string;
   email: string;
@@ -8,6 +10,7 @@ export interface AuthProps extends Record<string, unknown> {
 }
 
 export interface Env {
+  PROFILES: DurableObjectNamespace<ProfileStore>;
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;
 

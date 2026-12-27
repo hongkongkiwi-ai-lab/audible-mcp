@@ -1,6 +1,6 @@
 [package]
 name = "audible-mcp"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Pure-Rust Model Context Protocol (MCP) server and client library for Audible"
 license = "MIT"
@@ -11,6 +11,8 @@ categories = ["command-line-utilities", "api-bindings"]
 
 [features]
 default = ["audio-player"]
+# Library only. Never enable in distributed MCP or Worker builds.
+purchasing = []
 audio-player = ["dep:rodio"]
 
 [lib]

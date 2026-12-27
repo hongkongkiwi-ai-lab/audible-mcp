@@ -38,7 +38,7 @@ Key environment variables:
 | `AUDIBLE_AUTH_FILE` | Direct path to an Audible auth file (bypasses `config.toml`) |
 | `AUDIBLE_AUTH_JSON` | Inline auth JSON or base64 payload (for containers / Cloudflare Workers) |
 | `AUDIBLE_AUTH_PASSWORD` | Decryption password for encrypted (`json` or `bytes`) auth files |
-| `AUDIBLE_LOCALE` | Override marketplace (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`) |
+| `AUDIBLE_LOCALE` | Fallback marketplace (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`) |
 | `AUDIBLE_CONFIG_DIR` | Override config directory (default `~/.audible`) |
 | `AUDIBLE_MCP_LAZY` | Set `1` / `true` to expose only 3 lazy meta-tools (`search_tools`, `describe_tool`, `call_tool`) |
 | `MCP_API_KEY` | Require `Authorization: Bearer <key>` or `X-API-Key: <key>` on HTTP `/mcp` (legacy alias: `AUDIBLE_MCP_AUTH_TOKEN`) |
@@ -123,8 +123,12 @@ Resource templates: `audible://book/{asin}`, `audible://book/{asin}/chapters`, `
 
 Prompts: `continue_listening`, `study_notes`, `series_roadmap`, `next_listen`.
 
+## Choosing an account
+
+Use `list_profiles` to identify the appropriate account and marketplace. Pass its name in `profile` for account-specific tools. Confirm the intended account before making changes if ambiguous. On the Worker, link additional accounts at `/connect`. Amazon’s “Page Not Found” landing page is expected. Paste the full address only in the protected form.
+
 ## Cautions
 
-- Purchasing and credit-redemption tools are intentionally excluded from the MCP server, and `audible_api_request` is restricted to read-only `GET` requests.
+- Purchasing and credit-redemption tools are intentionally excluded from the MCP server, and `audible_api_request` is restricted to allowlisted `GET` requests. Standard builds exclude paid operations at compile time.
 - Never log or expose auth files, `AUDIBLE_AUTH_JSON`, or `AUDIBLE_AUTH_PASSWORD`.
 - Logs and proxy override warnings go to `stderr` so `stdout` stays clean for stdio JSON-RPC framing.

@@ -30,7 +30,7 @@ The client implements Audible's internal API, RSA-SHA256 ADP request signing, OA
 - **Resilience & Security Hardening**:
   - A 30-second library cache per client for the most recent sort order with automatic mutation invalidation, bounded pagination, and concurrent podcast/annotation batching.
   - Native clients use bounded retries with `Retry-After` support on transient `429` / `502` / `503` / `504` responses for idempotent `GET` requests.
-  - Strict ASIN / collection ID path-segment validation, URL-decoded purchasing blocklists, SSRF & size-capped streaming protection on asset downloads, atomic `0600` credential/config writes, and constant-time API key comparisons.
+  - Strict ASIN / collection ID path-segment validation, read-only raw API allowlist, SSRF & size-capped streaming protection on asset downloads, atomic `0600` credential/config writes, and constant-time API key comparisons.
 - **Stdio & Streamable HTTP** transports (`--transport stdio` or `--transport http` / `streamable-http`), with `GET /health`, graceful shutdown, and optional API key / Bearer token authentication (`--api-key` / `MCP_API_KEY`).
 - **Drop-in `audible-cli` compatibility**: Reads existing `~/.audible/config.toml` profiles and plaintext, `json`-encrypted, or `bytes`-encrypted auth files, plus built-in `auth`, `logout`/`deregister`, `encrypt`, `decrypt`, `doctor`, `sync`, `export-notes`, `search-notes`, and `series` CLI subcommands.
 
@@ -214,7 +214,7 @@ container run --rm -p 8000:8000 \
 - `AUDIBLE_AUTH_JSON`: Inline Audible auth JSON (or base64-encoded JSON/encrypted payload) for serverless / Workers deployments
 - `AUDIBLE_AUTH_FILE`: Direct path to an Audible auth file (bypasses `config.toml`)
 - `AUDIBLE_AUTH_PASSWORD`: Password if your auth file is AES-256-CBC encrypted (`json` or `bytes`)
-- `AUDIBLE_LOCALE`: Override marketplace country code (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`)
+- `AUDIBLE_LOCALE`: Fallback marketplace for credentials without a configured profile country (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`)
 - `AUDIBLE_CONFIG_DIR`: Override config directory (default `~/.audible`)
 - `AUDIBLE_MCP_LAZY`: Set to `1` / `true` to enable lazy tool-loading mode
 - `MCP_API_KEY`: Require `Authorization: Bearer <key>` or `X-API-Key: <key>` on HTTP `/mcp` requests (also supports legacy `AUDIBLE_MCP_AUTH_TOKEN`)
@@ -224,12 +224,21 @@ container run --rm -p 8000:8000 \
 
 ## Purchasing Safety
 
-- Purchasing/acquisition MCP tools (`add_to_library`) are removed from the MCP server, and `audible_api_request` is restricted to read-only `GET` requests.
-- In the Rust library (`AudibleClient`), purchasing/billing/credit-redemption mutations (`add_to_library` with `is_aycl: false`, and mutating purchasing/checkout/order/credit/subscription paths on `raw_api_request`) are **disabled by default** and require explicitly calling `.with_purchasing_enabled(true)`.
+The MCP exposes no purchase, credit redemption, subscription or billing mutation tools. It can still read credits and order history. The raw tool accepts only selected GET endpoints and query fields. It rejects request bodies, embedded queries, method overrides and unlisted routes.
 
-## Cloudflare Workers + Cloudflare Access OAuth (Workers-Only, No Containers)
+Paid library additions, raw mutations and their runtime opt-in are compiled out of standard builds. Library developers must explicitly compile with `--features purchasing` **and** call `.with_purchasing_enabled(true)` on their own client. The feature does not add MCP purchase tools. Release binaries and the Worker omit it.
 
-The `cloudflare/` directory deploys `audible-mcp` directly as a **Cloudflare Worker** (compiling the Rust MCP server to `wasm32-unknown-unknown` via `wasm-pack`) protected by OAuth 2.1 (`@cloudflare/workers-oauth-provider`) with a dedicated Google OAuth client by default.
+## Multiple Audible accounts
+
+On the Worker, open `/connect` and choose the marketplace for each Audible login. The profile name defaults to the marketplace code. Use a unique name such as `family-us` for a second US account. Existing links keep their original marketplace and become the default. Select **Make default** to change it. Choose another default before removing a primary profile if others remain.
+
+Use `list_profiles` or `audible://profiles` to see profile names, countries and the default. For example, call `get_library` with `{"profile":"uk"}` for the UK library or `{"profile":"us"}` for the US library. In lazy mode, put `profile` inside the tool's `arguments`. Calls without a profile and book or series resources use the default. Unknown profiles are rejected. Older MCP authorizations keep access only to the original account. Reauthorize the client to approve access to all current and future profiles.
+
+For the local server, run `audible-mcp auth --locale us --profile us` and `audible-mcp auth --locale uk --profile uk`. The most recent login becomes primary. Named profiles use their configured country.
+
+## Cloudflare Workers and Google OAuth
+
+The Worker runs Rust WASM and uses one SQLite-backed Durable Object per identity for encrypted profile storage. OAuth grants remain in OAUTH_KV.
 
 1. Create a Google OAuth web client for this deployment and register the exact redirect URI below. Request only OpenID, email and profile access.
    `https://<your-worker>.workers.dev/callback`
@@ -257,10 +266,10 @@ npm run build:wasm
 npm run deploy
 ```
 
-4. Visit `/connect` on the Worker and authenticate with Google. Choose your Audible marketplace and open Amazon in a new tab. After login, copy the complete final Amazon `/ap/maplanding` URL into the protected form within ten minutes. Treat the URL as a secret. Never paste it in chat.
+4. Visit `/connect` on the Worker and authenticate with Google. Choose your Audible marketplace and open Amazon in a new tab. **“Page Not Found” is expected after Amazon sign-in.** The page may also be blank. Copy the complete final Amazon `/ap/maplanding` URL into the protected form within ten minutes. Treat the URL as a secret. Never paste it in chat.
 5. Add the Worker’s `/mcp` URL to your MCP client, sign in with the same Google identity and approve the displayed client and redirect address. You can also link Audible during client authorization.
 
-Each provider subject has a separate encrypted device record in OAUTH_KV. Keep COOKIE_ENCRYPTION_KEY stable and use a separate namespace for each deployment. Changing that key requires relinking. Visit `/connect` to disconnect. Allow a minute for KV changes to propagate. Disconnecting removes the Worker’s copy. Revoke the device separately in Amazon settings. If you configure AUDIBLE_AUTH_JSON, every approved user can use that shared account.
+The first profile edit moves the existing encrypted single-account record from OAUTH_KV into the profile store. Keep COOKIE_ENCRYPTION_KEY stable and use a separate namespace for each deployment. Changing that key requires relinking. Visit `/connect` to disconnect. Disconnecting removes the Worker’s copy. Revoke the device separately in Amazon settings. If you configure AUDIBLE_AUTH_JSON, every approved user can use that shared account.
 
 Keep each deployment’s identity provider separate. Google mode rejects legacy Access grants. If you manage a separate Access deployment, set AUTH_PROVIDER to `access` and configure ACCESS_CLIENT_ID, ACCESS_CLIENT_SECRET, ACCESS_AUTHORIZATION_URL, ACCESS_TOKEN_URL and ACCESS_JWKS_URL for its own tenant. Never reuse another product’s OAuth credentials.
 

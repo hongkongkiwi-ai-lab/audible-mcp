@@ -530,6 +530,7 @@ pub struct AudibleClient {
     sidecar_url: String,
     auth_base_url: Option<String>,
     website_base_url: Option<String>,
+    #[cfg(feature = "purchasing")]
     purchasing_enabled: bool,
     library_cache: Arc<RwLock<Option<LibraryCacheEntry>>>,
 }
@@ -563,6 +564,7 @@ impl AudibleClient {
             sidecar_url: SIDECAR_URL.to_string(),
             auth_base_url: None,
             website_base_url: None,
+            #[cfg(feature = "purchasing")]
             purchasing_enabled: false,
             library_cache: Arc::new(RwLock::new(None)),
         })
@@ -734,6 +736,7 @@ impl AudibleClient {
 
     /// Explicitly opt in or out of purchasing / credit-redemption / billing API mutations.
     /// Disabled (`false`) by default for safety.
+    #[cfg(feature = "purchasing")]
     pub fn with_purchasing_enabled(mut self, enabled: bool) -> Self {
         self.purchasing_enabled = enabled;
         self
@@ -741,7 +744,14 @@ impl AudibleClient {
 
     /// Returns whether purchasing / billing API mutations are enabled on this client.
     pub fn purchasing_enabled(&self) -> bool {
-        self.purchasing_enabled
+        #[cfg(feature = "purchasing")]
+        {
+            self.purchasing_enabled
+        }
+        #[cfg(not(feature = "purchasing"))]
+        {
+            false
+        }
     }
 
     pub fn from_env_or_profile(profile: Option<&str>) -> Result<Self> {
@@ -944,7 +954,7 @@ impl AudibleClient {
     }
 
     /// Execute an ADP-signed HTTP request against the Audible API.
-    pub async fn signed_request(
+    async fn signed_request(
         &self,
         method: Method,
         path: &str,
@@ -2642,13 +2652,17 @@ impl AudibleClient {
     /// Add an audiobook or Plus/AYCL title to the user's Audible library.
     pub async fn add_to_library(&self, asin: &str, is_aycl: bool) -> Result<Value> {
         let asin = validate_path_segment(asin, "asin")?;
-        if !is_aycl && !self.purchasing_enabled {
-            return Err(AudibleError::InvalidInput(
-                "Non-Plus (purchasing/credit) add_to_library is disabled by default. Call `with_purchasing_enabled(true)` on AudibleClient to opt in.".into(),
-            ));
-        }
+        let method = match is_aycl {
+            true => Method::PUT,
+            #[cfg(feature = "purchasing")]
+            false if self.purchasing_enabled => Method::POST,
+            false => {
+                return Err(AudibleError::InvalidInput(
+                    "Paid library additions are disabled".into(),
+                ));
+            }
+        };
         let body = json!({ "asin": asin });
-        let method = if is_aycl { Method::PUT } else { Method::POST };
         let resp = self
             .signed_request(method, "library/item", &[], Some(&body), &[])
             .await?;
@@ -3699,22 +3713,18 @@ impl AudibleClient {
         body: Option<&Value>,
     ) -> Result<Value> {
         let validated_path = validate_raw_api_path(path)?;
-        if !self.purchasing_enabled && is_purchasing_api_request(method, validated_path) {
-            return Err(AudibleError::InvalidInput(format!(
-                "Purchasing/billing API call '{} {}' is disabled by default. Call `with_purchasing_enabled(true)` on AudibleClient to opt in.",
-                method.to_ascii_uppercase(),
-                validated_path
-            )));
-        }
         let verb = match method.to_ascii_uppercase().as_str() {
-            "GET" => Method::GET,
-            "POST" => Method::POST,
-            "PUT" => Method::PUT,
-            "DELETE" => Method::DELETE,
-            other => {
-                return Err(AudibleError::InvalidInput(format!(
-                    "Unsupported HTTP method '{other}'. Allowed: GET, POST, PUT, DELETE"
-                )));
+            "GET" if body.is_none() => Method::GET,
+            #[cfg(feature = "purchasing")]
+            "POST" if self.purchasing_enabled => Method::POST,
+            #[cfg(feature = "purchasing")]
+            "PUT" if self.purchasing_enabled => Method::PUT,
+            #[cfg(feature = "purchasing")]
+            "DELETE" if self.purchasing_enabled => Method::DELETE,
+            _ => {
+                return Err(AudibleError::InvalidInput(
+                    "Raw API mutations and GET bodies are disabled".into(),
+                ));
             }
         };
         let query_pairs: Vec<(String, String)> = params
