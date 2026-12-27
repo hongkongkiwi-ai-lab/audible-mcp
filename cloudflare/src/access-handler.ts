@@ -165,7 +165,7 @@ app.get("/callback", async (c) => {
 
   const tokenResp = await fetch(provider.token, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
