@@ -403,9 +403,10 @@ impl AudibleClient {
         resolved: Option<&ResolvedAuthConfig>,
     ) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
+        let http =
+            crate::proxy::apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(30)))
+                .map_err(AudibleError::InvalidInput)?
+                .build()?;
         #[cfg(target_arch = "wasm32")]
         let http = reqwest::Client::builder().build()?;
         let api_base_url = auth.locale.api_base_url();

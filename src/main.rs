@@ -24,6 +24,13 @@ use audible_mcp::server::{AudibleMcpServer, build_http_router};
     about = "Pure-Rust Audible MCP server and CLI"
 )]
 struct Cli {
+    /// Route outbound HTTP/HTTPS requests through a proxy (HTTP, HTTPS, SOCKS4/5).
+    /// Overrides MCP_PROXY, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, and SOCKS_PROXY.
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+    /// Comma-separated hosts/domains to bypass the proxy (overrides NO_PROXY).
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -59,9 +66,10 @@ enum Commands {
         /// Enable lazy tool-loading mode (exposes only 3 meta-tools: search_tools, describe_tool, call_tool).
         #[arg(long, env = "AUDIBLE_MCP_LAZY", default_value_t = false)]
         lazy: bool,
-        /// Optional Bearer token required on HTTP /mcp requests.
-        #[arg(long, env = "AUDIBLE_MCP_AUTH_TOKEN")]
-        bearer_token: Option<String>,
+        /// Optional API key / Bearer token required on HTTP /mcp requests
+        /// (accepts `Authorization: Bearer <key>` or `X-API-Key: <key>`).
+        #[arg(long = "api-key", visible_alias = "bearer-token", env = "MCP_API_KEY")]
+        api_key: Option<String>,
     },
     /// Interactive pure-Rust OAuth PKCE browser login for Audible.
     #[command(visible_alias = "login")]
@@ -328,27 +336,37 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    audible_mcp::proxy::set_cli_overrides(cli.proxy, cli.no_proxy);
+
     let default_lazy = std::env::var("AUDIBLE_MCP_LAZY")
         .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
-    let default_bearer = std::env::var("AUDIBLE_MCP_AUTH_TOKEN")
+    let fallback_api_key = std::env::var("MCP_API_KEY")
         .ok()
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("AUDIBLE_MCP_AUTH_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
 
     match cli.command.unwrap_or(Commands::Serve {
         transport: Transport::Stdio,
         host: "127.0.0.1".into(),
         port: 8000,
         lazy: default_lazy,
-        bearer_token: default_bearer,
+        api_key: fallback_api_key.clone(),
     }) {
         Commands::Serve {
             transport,
             host,
             port,
             lazy,
-            bearer_token,
-        } => run_serve(transport, &host, port, lazy, bearer_token).await,
+            api_key,
+        } => {
+            let resolved_api_key = api_key.filter(|s| !s.is_empty()).or(fallback_api_key);
+            run_serve(transport, &host, port, lazy, resolved_api_key).await
+        }
         Commands::Auth {
             locale,
             profile,
@@ -565,7 +583,9 @@ async fn run_auth(
     let auth_code = extract_authorization_code(&redirect_url)?;
 
     eprintln!("Exchanging authorization code and registering Audible device...");
-    let http = reqwest::Client::new();
+    let http = audible_mcp::proxy::apply_proxy(reqwest::Client::builder())
+        .map_err(anyhow::Error::msg)?
+        .build()?;
     let authenticator = register_device(&http, &session, &auth_code).await?;
 
     let (target_format, resolved_pwd) = if encrypt {
@@ -634,7 +654,9 @@ async fn run_deregister(
     password: Option<&str>,
 ) -> Result<()> {
     let (mut auth, resolved) = load_authenticator(profile, password)?;
-    let http = reqwest::Client::new();
+    let http = audible_mcp::proxy::apply_proxy(reqwest::Client::builder())
+        .map_err(anyhow::Error::msg)?
+        .build()?;
     let resp = auth.deregister(&http, all).await?;
     println!("{}", serde_json::to_string_pretty(&resp)?);
     eprintln!(

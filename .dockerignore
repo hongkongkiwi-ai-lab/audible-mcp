@@ -1,0 +1,7 @@
+target/
+.git/
+.github/
+cloudflare/
+tests/
+*.log
+.DS_Store

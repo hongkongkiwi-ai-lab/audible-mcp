@@ -128,10 +128,58 @@ audible-mcp serve --transport http --host 127.0.0.1 --port 8000 --lazy
 # Health endpoint: http://127.0.0.1:8000/health
 ```
 
-Optional Bearer authentication for HTTP mode:
+Optional API key / Bearer authentication for HTTP mode (accepts either `Authorization: Bearer <key>` or `X-API-Key: <key>`):
 
 ```bash
-AUDIBLE_MCP_AUTH_TOKEN=my-secret-token audible-mcp serve --transport http --port 8000
+MCP_API_KEY=my-secret-token audible-mcp serve --transport http --port 8000
+# or via CLI flag:
+audible-mcp serve --transport http --port 8000 --api-key my-secret-token
+```
+
+### 6. Proxy Support (HTTP / HTTPS / SOCKS4 / SOCKS5)
+
+All native modes (CLI, MCP stdio, Streamable HTTP, Docker, and Apple Container) support outbound HTTP, HTTPS, SOCKS4, SOCKS4a, SOCKS5, and SOCKS5h proxies (with optional `user:pass@` credentials):
+
+```bash
+# CLI flags (override all proxy environment variables)
+audible-mcp --proxy socks5h://127.0.0.1:1080 --no-proxy "localhost,127.0.0.1" doctor --verify-api
+audible-mcp --proxy http://user:pass@proxy.example:8080 serve --transport http --port 8000
+
+# Environment variables (MCP_PROXY overrides scheme-specific vars)
+MCP_PROXY=socks5h://127.0.0.1:1080 audible-mcp serve --transport stdio
+HTTPS_PROXY=http://proxy.example:8080 NO_PROXY=localhost audible-mcp doctor --verify-api
+```
+
+Precedence:
+1. `--proxy` / `--no-proxy` CLI flags (highest priority)
+2. `MCP_PROXY` (routes all schemes)
+3. Standard env vars: `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`, `NO_PROXY` (uppercase checked before lowercase)
+
+If both `--proxy` and any proxy environment variable are set (or both `--no-proxy` and `NO_PROXY`/`no_proxy` are set), a redacted warning is printed to `stderr` (never `stdout`, preserving MCP stdio JSON-RPC framing) listing the overridden variable names without exposing credentials.
+
+### 7. Docker & Apple Container (Multi-Arch OCI)
+
+The included `Dockerfile` builds a headless multi-arch (`linux/amd64`, `linux/arm64`) OCI image compatible with both Docker and Apple Container (`container`):
+
+```bash
+# Docker — build and run Streamable HTTP MCP server
+docker build -t audible-mcp .
+docker run --rm -p 8000:8000 \
+  -e MCP_API_KEY=my-secret-token \
+  -e MCP_PROXY=http://host.docker.internal:8080 \
+  -v "$HOME/.audible:/home/audible/.audible:ro" \
+  audible-mcp
+
+# Docker — run CLI or stdio MCP
+docker run --rm -v "$HOME/.audible:/home/audible/.audible:ro" audible-mcp doctor
+docker run -i --rm -v "$HOME/.audible:/home/audible/.audible:ro" audible-mcp serve --transport stdio
+
+# Apple Container (macOS) — build and run Streamable HTTP MCP server
+container build --tag audible-mcp .
+container run --rm -p 8000:8000 \
+  -e MCP_API_KEY=my-secret-token \
+  -v "$HOME/.audible:/home/audible/.audible:ro" \
+  audible-mcp
 ```
 
 ### Environment Variables
@@ -143,7 +191,10 @@ AUDIBLE_MCP_AUTH_TOKEN=my-secret-token audible-mcp serve --transport http --port
 - `AUDIBLE_LOCALE`: Override marketplace country code (`us`, `uk`, `de`, `fr`, `ca`, `it`, `au`, `in`, `jp`, `es`, `br`)
 - `AUDIBLE_CONFIG_DIR`: Override config directory (default `~/.audible`)
 - `AUDIBLE_MCP_LAZY`: Set to `1` / `true` to enable lazy tool-loading mode
-- `AUDIBLE_MCP_AUTH_TOKEN`: Require `Authorization: Bearer <token>` on HTTP `/mcp` requests
+- `MCP_API_KEY`: Require `Authorization: Bearer <key>` or `X-API-Key: <key>` on HTTP `/mcp` requests (also supports legacy `AUDIBLE_MCP_AUTH_TOKEN`)
+- `MCP_PROXY`: Outbound proxy URL for all schemes (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`)
+- `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `SOCKS_PROXY` / `NO_PROXY`: Standard proxy environment variables (case-insensitive)
+- `MCP_PROXY_INSECURE`: Set to `1` / `true` / `yes` to skip TLS verification when using an intercepting proxy
 
 ## Purchasing Safety
 
