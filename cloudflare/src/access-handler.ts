@@ -1,3 +1,4 @@
+import { acceptsIdentity, identity } from "./identity.ts";
 import { bodyLimit } from "hono/body-limit";
 import { html } from "hono/html";
 import type { Context } from "hono";
@@ -31,17 +32,6 @@ interface StoredOAuthState {
   exp: number;
 }
 
-function isAccessConfigured(env: Env): boolean {
-  return Boolean(
-    env.ACCESS_CLIENT_ID &&
-      env.ACCESS_CLIENT_SECRET &&
-      env.ACCESS_AUTHORIZATION_URL &&
-      env.ACCESS_TOKEN_URL &&
-      env.ACCESS_JWKS_URL &&
-      env.COOKIE_ENCRYPTION_KEY
-  );
-}
-
 const app = new Hono<{ Bindings: Env }>();
 
 app.get("/", (c) => {
@@ -54,7 +44,8 @@ app.get("/", (c) => {
     mcp_endpoint: `${origin}/mcp`,
     oauth_metadata: `${origin}/.well-known/oauth-authorization-server`,
     oauth_callback: `${origin}/callback`,
-    cloudflare_access_oidc_configured: isAccessConfigured(c.env),
+    identity_provider: c.env.AUTH_PROVIDER ?? "access",
+    identity_configured: Boolean(identity(c.env) && c.env.COOKIE_ENCRYPTION_KEY),
     audible_auth_mode: c.env.AUDIBLE_AUTH_JSON ? "shared" : "per-user",
     audible_auth_configured: Boolean(c.env.AUDIBLE_AUTH_JSON),
     purchasing_tools: "disabled",
@@ -65,7 +56,8 @@ app.get("/health", (c) => {
   return c.json({
     status: "ok",
     version,
-    cloudflare_access_oidc_configured: isAccessConfigured(c.env),
+    identity_provider: c.env.AUTH_PROVIDER ?? "access",
+    identity_configured: Boolean(identity(c.env) && c.env.COOKIE_ENCRYPTION_KEY),
     audible_auth_mode: c.env.AUDIBLE_AUTH_JSON ? "shared" : "per-user",
     audible_auth_configured: Boolean(c.env.AUDIBLE_AUTH_JSON),
   });
@@ -82,11 +74,9 @@ app.get("/authorize", async (c) => {
 });
 
 async function startAccess(c: AppContext, oauthReqInfo?: AuthRequest) {
-  if (!isAccessConfigured(c.env)) {
-    return c.text(
-      "Cloudflare Access OIDC secrets are not configured yet. Set ACCESS_CLIENT_ID, ACCESS_CLIENT_SECRET, ACCESS_AUTHORIZATION_URL, ACCESS_TOKEN_URL, ACCESS_JWKS_URL, and COOKIE_ENCRYPTION_KEY via `wrangler secret put`.",
-      503
-    );
+  const provider = identity(c.env);
+  if (!provider || !c.env.COOKIE_ENCRYPTION_KEY) {
+    return c.text("Sign-in is awaiting configuration. Please try again later.", 503);
   }
 
   const state = base64UrlEncode(crypto.getRandomValues(new Uint8Array(24)));
@@ -105,12 +95,13 @@ async function startAccess(c: AppContext, oauthReqInfo?: AuthRequest) {
 
   if (encryptedCookie.length > 3900) return c.text("Authorization request too large", 400);
   const callbackUrl = new URL("/callback", c.req.url).href;
-  const authUrl = new URL(c.env.ACCESS_AUTHORIZATION_URL);
+  const authUrl = new URL(provider.authorization);
   authUrl.searchParams.set("response_type", "code");
-  authUrl.searchParams.set("client_id", c.env.ACCESS_CLIENT_ID);
+  authUrl.searchParams.set("client_id", provider.id);
   authUrl.searchParams.set("redirect_uri", callbackUrl);
   authUrl.searchParams.set("scope", "openid email profile");
   authUrl.searchParams.set("state", state);
+  if (provider.google) authUrl.searchParams.set("nonce", state);
   authUrl.searchParams.set("code_challenge", codeChallenge);
   authUrl.searchParams.set("code_challenge_method", "S256");
 
@@ -132,15 +123,16 @@ async function startAccess(c: AppContext, oauthReqInfo?: AuthRequest) {
 }
 
 app.get("/callback", async (c) => {
-  if (!isAccessConfigured(c.env)) {
-    return c.text("Cloudflare Access OIDC secrets are not configured.", 503);
+  const provider = identity(c.env);
+  if (!provider || !c.env.COOKIE_ENCRYPTION_KEY) {
+    return c.text("Sign-in is awaiting configuration. Please try again later.", 503);
   }
 
   const url = new URL(c.req.url);
   const error = url.searchParams.get("error");
   if (error) {
     const desc = url.searchParams.get("error_description") ?? error;
-    return c.text(`Cloudflare Access authentication failed: ${desc}`, 403);
+    return c.text(`OIDC authentication failed: ${desc}`, 403);
   }
 
   const code = url.searchParams.get("code");
@@ -166,13 +158,14 @@ app.get("/callback", async (c) => {
     grant_type: "authorization_code",
     code,
     redirect_uri: callbackUrl,
-    client_id: c.env.ACCESS_CLIENT_ID,
-    client_secret: c.env.ACCESS_CLIENT_SECRET,
+    client_id: provider.id,
+    client_secret: provider.secret,
     code_verifier: stored.codeVerifier,
   });
 
-  const tokenResp = await fetch(c.env.ACCESS_TOKEN_URL, {
+  const tokenResp = await fetch(provider.token, {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Accept: "application/json",
@@ -181,7 +174,7 @@ app.get("/callback", async (c) => {
   });
 
   if (!tokenResp.ok) {
-    return c.text("Cloudflare Access code exchange failed", 502);
+    return c.text("OIDC code exchange failed", 502);
   }
 
   const tokenJson = (await tokenResp.json()) as {
@@ -189,18 +182,22 @@ app.get("/callback", async (c) => {
     access_token?: string;
   };
   if (!tokenJson.id_token) {
-    return c.text("Cloudflare Access token response did not include an id_token", 502);
+    return c.text("OIDC token response did not include an id_token", 502);
   }
 
-  // Verify Cloudflare Access OIDC ID token signature & audience against JWKS
+  // Verify OIDC OIDC ID token signature & audience against JWKS
   let payload: Awaited<ReturnType<typeof jwtVerify>>["payload"];
   try {
-    const jwks = getCachedJwks(c.env.ACCESS_JWKS_URL);
+    const jwks = getCachedJwks(provider.keys);
     ({ payload } = await jwtVerify(tokenJson.id_token, jwks, {
-      audience: c.env.ACCESS_CLIENT_ID,
+      audience: provider.id,
+      ...(provider.google ? {
+        issuer: ["https://accounts.google.com", "accounts.google.com"],
+        algorithms: ["RS256"], requiredClaims: ["exp", "iat", "sub", "email"],
+      } : {}),
     }));
   } catch {
-    return c.text("Cloudflare Access ID token verification failed", 403);
+    return c.text("OIDC ID token verification failed", 403);
   }
 
   const sub = typeof payload.sub === "string" ? payload.sub : "";
@@ -208,10 +205,16 @@ app.get("/callback", async (c) => {
   const name = typeof payload.name === "string" ? payload.name : email;
 
   if (!sub) {
-    return c.text("Verified Cloudflare Access ID token is missing 'sub' claim", 403);
+    return c.text("Verified OIDC ID token is missing 'sub' claim", 403);
   }
 
-  const props: AuthProps = { sub, email, name };
+  if (provider.google && (payload.email_verified !== true || payload.nonce !== state)) {
+    return c.text("Google identity verification failed", 403);
+  }
+  const props: AuthProps = provider.google
+    ? { provider: "google", sub: "google:" + sub, email, name }
+    : { sub, email, name };
+  if (!acceptsIdentity(c.env, props)) return c.text("This account is not authorized.", 403);
   return showAccount(c, { props, request: stored.oauthReqInfo, exp: Date.now() + 600_000 });
 });
 
@@ -262,7 +265,7 @@ async function showAccount(c: AppContext, session: AccountSession, notice = "") 
   <form method="post" action="/connect" autocomplete="off">
   <input type="hidden" name="nonce" value="${session.nonce}">
   ${connected ? html`
-    ${request ? html`<button name="action" value="allow">Allow access</button>` : html`<p>Connect your MCP client to <code>${new URL(c.req.url).origin}/mcp</code> with this same Access identity.</p>`}
+    ${request ? html`<button name="action" value="allow">Allow access</button>` : html`<p>Connect your MCP client to <code>${new URL(c.req.url).origin}/mcp</code> with this same sign-in identity.</p>`}
     ${shared ? "This account is managed by the server owner." : html`<p>Disconnecting removes the stored credentials. Changes may take a minute to reach every location.</p><button class="secondary" name="action" value="disconnect">Disconnect Audible</button>`}`
     : login ? html`
     <p>1. Sign in on Amazon in a new tab. Keep this page open.</p>
@@ -270,7 +273,7 @@ async function showAccount(c: AppContext, session: AccountSession, notice = "") 
     <p>2. Copy the entire final address from Amazon’s address bar, even if the page looks blank. Paste it only here within ten minutes.</p>
     <label>Amazon redirect URL<input name="redirect" type="password" autocomplete="off" required maxlength="16384"></label>
     <button name="action" value="finish">Connect Audible</button>`
-    : html`<p>Choose the marketplace where you bought your books. Your Amazon password stays on Amazon. This Worker stores encrypted device credentials for your Access identity.</p>
+    : html`<p>Choose the marketplace where you bought your books. Your Amazon password stays on Amazon. This Worker stores encrypted device credentials for your sign-in identity.</p>
     <label>Marketplace <select name="market">${markets.map(m => html`<option value="${m}">${m.toUpperCase()}</option>`)}</select></label>
     <button name="action" value="start">Continue</button>`}
   <button class="secondary" name="action" value="cancel" formnovalidate>Cancel</button>
@@ -284,7 +287,7 @@ app.post("/connect", bodyLimit({ maxSize: 65536 }), async (c) => {
     return c.text("Invalid form origin", 403);
   }
   const session = await open<AccountSession>(getCookie(c.req.raw, cookie(c)) ?? "", c.env.COOKIE_ENCRYPTION_KEY, "account");
-  if (!session || session.exp <= Date.now()) return c.text("Session expired. Restart sign-in.", 403);
+  if (!session || !acceptsIdentity(c.env, session.props) || session.exp <= Date.now()) return c.text("Session expired. Restart sign-in.", 403);
   const form = new URLSearchParams(await c.req.text());
   if (!session.nonce || session.nonce !== form.get("nonce")) return c.text("Restart sign-in in this tab.", 403);
   const action = form.get("action");

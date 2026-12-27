@@ -24,3 +24,16 @@ test("Access and account cookies cannot be substituted", async () => {
   assert.equal(await open(token, "fixture", "account"), null);
   assert.equal(await open(token, "wrong", "access"), null);
 });
+
+test("Google mode rejects legacy identities and never falls back to Access", async () => {
+  const { identity, acceptsIdentity } = await import("../src/identity.ts");
+  const env = { AUTH_PROVIDER: "google", GOOGLE_ALLOWED_EMAIL: "owner@example.org",
+    ACCESS_CLIENT_ID: "old", ACCESS_CLIENT_SECRET: "old", ACCESS_AUTHORIZATION_URL: "old",
+    ACCESS_TOKEN_URL: "old", ACCESS_JWKS_URL: "old" };
+  assert.equal(identity(env), null);
+  const props = { sub: "google:123", email: "owner@example.org" };
+  assert.equal(acceptsIdentity(env, props), false);
+  assert.equal(acceptsIdentity(env, { ...props, provider:"google" }), true);
+  assert.equal(acceptsIdentity(env, { ...props, provider:"google", email:"other@example.org" }), false);
+  assert.equal(identity({ ...env, GOOGLE_CLIENT_ID:"new", GOOGLE_CLIENT_SECRET:"fixture" }).token, "https://oauth2.googleapis.com/token");
+});

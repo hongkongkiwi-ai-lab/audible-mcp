@@ -1,3 +1,4 @@
+import { acceptsIdentity } from "./identity.ts";
 import { MAX_MCP_BODY_BYTES, readMcpBody } from "./request-body";
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { accessHandler } from "./access-handler";
@@ -52,7 +53,7 @@ const mcpApiHandler = {
 
     try {
       const sub = (ctx.props as Partial<AuthProps>)?.sub;
-      if (!sub) return new Response("Missing identity", { status: 403 });
+      if (!sub || !acceptsIdentity(env, ctx.props as Partial<AuthProps>)) return new Response("Missing identity", { status: 403 });
       const account = env.AUDIBLE_AUTH_JSON ? null : await readAccount(env, sub);
       if (!account && !env.AUDIBLE_AUTH_JSON) {
         return Response.json({ error: "Connect Audible at /connect and retry in one minute." },

@@ -65,3 +65,17 @@ test("protected form links an Amazon device to one identity and disconnects it",
   assert.equal((await post("disconnect")).status, 200);
   assert.equal(await readAccount(env, "alice"), null);
 });
+
+test("Google starts with the app callback and does not use the old provider", async () => {
+  const env = { AUTH_PROVIDER: "google", COOKIE_ENCRYPTION_KEY: "test",
+    GOOGLE_CLIENT_ID: "google-fixture", GOOGLE_CLIENT_SECRET: "fixture", GOOGLE_ALLOWED_EMAIL: "owner@example.org" };
+  const response = await accessHandler.request("https://example.org/connect", {}, env);
+  assert.equal(response.status, 302);
+  const url = new URL(response.headers.get("location"));
+  assert.equal(url.origin, "https://accounts.google.com");
+  assert.equal(url.searchParams.get("redirect_uri"), "https://example.org/callback");
+  assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+  assert.ok(url.searchParams.get("nonce"));
+  assert.ok(!url.searchParams.has("client_secret"));
+  assert.equal((await accessHandler.request("https://example.org/connect", {}, { ...env, GOOGLE_CLIENT_SECRET: "" })).status, 503);
+});

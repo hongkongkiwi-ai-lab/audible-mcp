@@ -229,19 +229,18 @@ container run --rm -p 8000:8000 \
 
 ## Cloudflare Workers + Cloudflare Access OAuth (Workers-Only, No Containers)
 
-The `cloudflare/` directory deploys `audible-mcp` directly as a **Cloudflare Worker** (compiling the Rust MCP server to `wasm32-unknown-unknown` via `wasm-pack`) protected by OAuth 2.1 (`@cloudflare/workers-oauth-provider`) backed by **Cloudflare Access for SaaS (OIDC)**.
+The `cloudflare/` directory deploys `audible-mcp` directly as a **Cloudflare Worker** (compiling the Rust MCP server to `wasm32-unknown-unknown` via `wasm-pack`) protected by OAuth 2.1 (`@cloudflare/workers-oauth-provider`) with a dedicated Google OAuth client by default.
 
-1. Create a **Cloudflare Access for SaaS (OIDC)** application in Zero Trust with callback URL:
+1. Create a Google OAuth web client for this deployment and register the exact redirect URI below. Request only OpenID, email and profile access.
    `https://<your-worker>.workers.dev/callback`
 2. Configure Worker secrets in `cloudflare/`:
 
 ```bash
 cd cloudflare
-npx wrangler secret put ACCESS_CLIENT_ID
-npx wrangler secret put ACCESS_CLIENT_SECRET
-npx wrangler secret put ACCESS_AUTHORIZATION_URL
-npx wrangler secret put ACCESS_TOKEN_URL
-npx wrangler secret put ACCESS_JWKS_URL
+npx wrangler secret put GOOGLE_CLIENT_ID
+npx wrangler secret put GOOGLE_CLIENT_SECRET
+# One verified Google email address permitted to sign in
+npx wrangler secret put GOOGLE_ALLOWED_EMAIL
 openssl rand -hex 32 | npx wrangler secret put COOKIE_ENCRYPTION_KEY
 # Optional shared account only. Omit for per-user sign-in.
 # npx wrangler secret put AUDIBLE_AUTH_JSON < ~/.audible/audible.json
@@ -258,10 +257,12 @@ npm run build:wasm
 npm run deploy
 ```
 
-4. Visit `/connect` on the Worker and authenticate through Cloudflare Access. Choose your Audible marketplace and open Amazon in a new tab. After login, copy the complete final Amazon `/ap/maplanding` URL into the protected form within ten minutes. Treat the URL as a secret. Never paste it in chat.
-5. Add the Worker’s `/mcp` URL to your MCP client, sign in with the same Access identity and approve the displayed client and redirect address. You can also link Audible during client authorization.
+4. Visit `/connect` on the Worker and authenticate with Google. Choose your Audible marketplace and open Amazon in a new tab. After login, copy the complete final Amazon `/ap/maplanding` URL into the protected form within ten minutes. Treat the URL as a secret. Never paste it in chat.
+5. Add the Worker’s `/mcp` URL to your MCP client, sign in with the same Google identity and approve the displayed client and redirect address. You can also link Audible during client authorization.
 
-Each Access subject has a separate encrypted device record in OAUTH_KV. Keep COOKIE_ENCRYPTION_KEY stable and use a separate namespace for each deployment. Changing that key requires relinking. Visit `/connect` to disconnect. Allow a minute for KV changes to propagate. Disconnecting removes the Worker’s copy. Revoke the device separately in Amazon settings. If you configure AUDIBLE_AUTH_JSON, every approved Access user can use that shared account.
+Each provider subject has a separate encrypted device record in OAUTH_KV. Keep COOKIE_ENCRYPTION_KEY stable and use a separate namespace for each deployment. Changing that key requires relinking. Visit `/connect` to disconnect. Allow a minute for KV changes to propagate. Disconnecting removes the Worker’s copy. Revoke the device separately in Amazon settings. If you configure AUDIBLE_AUTH_JSON, every approved user can use that shared account.
+
+Keep each deployment’s identity provider separate. Google mode rejects legacy Access grants. If you manage a separate Access deployment, set AUTH_PROVIDER to `access` and configure ACCESS_CLIENT_ID, ACCESS_CLIENT_SECRET, ACCESS_AUTHORIZATION_URL, ACCESS_TOKEN_URL and ACCESS_JWKS_URL for its own tenant. Never reuse another product’s OAuth credentials.
 
 ## Release archives
 
