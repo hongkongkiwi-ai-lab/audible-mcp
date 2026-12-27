@@ -37,6 +37,7 @@ impl Default for PlayerStatus {
 
 /// Validate that `path` exists and is a supported local DRM-free audio file.
 pub fn validate_drm_free_audio_path(path: &Path) -> Result<PathBuf> {
+    crate::client::validate_no_traversal(path)?;
     if !path.exists() {
         return Err(AudibleError::InvalidInput(format!(
             "Audio file not found: {}",

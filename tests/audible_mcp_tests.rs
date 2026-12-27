@@ -6,7 +6,7 @@ use audible_mcp::auth::{
 };
 use audible_mcp::client::{
     AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest, find_chapter_for_position,
-    format_book, ms_to_hms, parse_hms_to_ms,
+    format_book, ms_to_hms, parse_hms_to_ms, validate_no_traversal,
 };
 use audible_mcp::crypto::{
     AuthFileFormat, decrypt_adrm_voucher, decrypt_auth_bytes, decrypt_auth_json,
@@ -15,7 +15,11 @@ use audible_mcp::crypto::{
 };
 use audible_mcp::locale::Locale;
 use audible_mcp::player::{AudioPlayerHandle, validate_drm_free_audio_path};
-use audible_mcp::server::{AudibleMcpServer, build_http_router};
+use audible_mcp::server::{
+    AudibleMcpServer, HttpRouterConfig, MAX_HTTP_BODY_BYTES, build_http_router,
+    build_http_router_with_config, constant_time_eq, is_loopback_host, validate_host_header,
+    validate_http_bind_security, validate_origin_header,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
@@ -1382,4 +1386,325 @@ fn test_local_player_path_validation_and_idle_status() {
     let status = player.status().unwrap();
     assert_eq!(status.state, "idle");
     assert_eq!(status.position_ms, 0);
+}
+
+#[tokio::test]
+async fn test_build_url_and_raw_api_request_ssrf_rejection() {
+    let mock_server = MockServer::start().await;
+    let evil_server = MockServer::start().await;
+    let (_, pem) = generate_test_rsa_pem();
+    let auth = make_test_authenticator(&pem);
+    let client = AudibleClient::from_authenticator(auth, None)
+        .expect("client")
+        .with_base_urls(mock_server.uri(), format!("{}/sidecar", mock_server.uri()));
+
+    // Evil server must never receive any request (no ADP credential leak)
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"leaked": true})))
+        .expect(0)
+        .mount(&evil_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/library"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": []})))
+        .mount(&mock_server)
+        .await;
+
+    let evil_url = format!("{}/steal", evil_server.uri());
+    let malicious_paths = vec![
+        evil_url.as_str(),
+        "http://evil.example.com/1.0/library",
+        "https://evil.example.com/1.0/library",
+        "HTTP://evil.example.com/1.0/library",
+        "file:///etc/passwd",
+        "ftp://evil.example.com/x",
+        "//evil.example.com/1.0/library",
+        "\\\\evil.example.com\\share",
+        "/1.0/@evil.example.com/library",
+        "/1.0/library/../../admin",
+        "/1.0/library/%2e%2e/admin",
+        "/1.0/library\r\nX-Injected: 1",
+        "/1.0/library\nfoo",
+        "/1.0/library\0bar",
+        "/1.0/library#fragment",
+        "",
+        "   ",
+        "/",
+    ];
+
+    for bad in malicious_paths {
+        assert!(
+            client.build_url(bad, &[]).is_err(),
+            "build_url should reject malicious path: {bad:?}"
+        );
+        assert!(
+            client
+                .raw_api_request(bad, "GET", None, None)
+                .await
+                .is_err(),
+            "raw_api_request should reject malicious path: {bad:?}"
+        );
+    }
+
+    // Valid relative paths succeed against the configured Audible API base URL
+    assert!(client.build_url("/1.0/library", &[]).is_ok());
+    assert!(client.build_url("1.0/library", &[]).is_ok());
+    assert!(client.build_url("library", &[]).is_ok());
+    let ok = client
+        .raw_api_request("/1.0/library", "GET", None, None)
+        .await
+        .expect("valid relative path should succeed");
+    assert_eq!(ok["items"], json!([]));
+}
+
+#[test]
+fn test_path_traversal_and_http_allowed_dir_restrictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    // Direct traversal & null bytes always blocked
+    assert!(validate_no_traversal(std::path::Path::new("../secret.pdf")).is_err());
+    assert!(validate_no_traversal(std::path::Path::new("/tmp/a/../b")).is_err());
+    assert!(validate_no_traversal(std::path::Path::new("/tmp/bad\0file.pdf")).is_err());
+    assert!(validate_no_traversal(std::path::Path::new("")).is_err());
+
+    // HTTP mode without allowed_dir denies all file-system tool paths
+    let http_no_dir = AudibleMcpServer::new().with_http_mode(true);
+    assert!(
+        http_no_dir
+            .resolve_mcp_path(&allowed.join("cover.jpg").to_string_lossy(), false)
+            .is_err()
+    );
+
+    // HTTP mode with allowed_dir permits files inside allowed_dir and rejects outside/traversal
+    let http_with_dir = AudibleMcpServer::new()
+        .with_http_mode(true)
+        .with_allowed_dir(Some(allowed.clone()));
+    let inside_target = http_with_dir
+        .resolve_mcp_path("nested/cover.jpg", false)
+        .expect("relative path inside allowed_dir should succeed");
+    assert!(inside_target.starts_with(std::fs::canonicalize(&allowed).unwrap()));
+
+    assert!(
+        http_with_dir
+            .resolve_mcp_path(&outside.join("escape.jpg").to_string_lossy(), false)
+            .is_err(),
+        "absolute path outside allowed_dir must be rejected"
+    );
+    assert!(
+        http_with_dir
+            .resolve_mcp_path("../outside/escape.jpg", false)
+            .is_err(),
+        "traversal out of allowed_dir must be rejected"
+    );
+
+    // Existing file read check inside allowed_dir
+    let audio_file = allowed.join("book.mp3");
+    std::fs::write(&audio_file, b"mp3").unwrap();
+    assert!(http_with_dir.resolve_mcp_path("book.mp3", true).is_ok());
+
+    #[cfg(unix)]
+    {
+        let secret = outside.join("secret.mp3");
+        std::fs::write(&secret, b"secret").unwrap();
+        let link = allowed.join("link.mp3");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        assert!(
+            http_with_dir
+                .resolve_mcp_path(&link.to_string_lossy(), true)
+                .is_err(),
+            "symlink escaping allowed_dir must be rejected for reads"
+        );
+        assert!(
+            http_with_dir
+                .resolve_mcp_path(&link.to_string_lossy(), false)
+                .is_err(),
+            "symlink target must be rejected for writes"
+        );
+    }
+
+    // Stdio mode still blocks `..` traversal while allowing normal absolute paths
+    let stdio_srv = AudibleMcpServer::new();
+    assert!(stdio_srv.resolve_mcp_path("../escape.pdf", false).is_err());
+    assert!(
+        stdio_srv
+            .resolve_mcp_path(&outside.join("ok.pdf").to_string_lossy(), false)
+            .is_ok()
+    );
+}
+
+#[test]
+fn test_constant_time_auth_origin_host_and_non_loopback_bind_guard() {
+    assert!(constant_time_eq("secret-token-123", "secret-token-123"));
+    assert!(!constant_time_eq("secret-token-123", "secret-token-124"));
+    assert!(!constant_time_eq("short", "much-longer-token"));
+
+    assert!(is_loopback_host("127.0.0.1"));
+    assert!(is_loopback_host("127.0.0.1:8000"));
+    assert!(is_loopback_host("localhost"));
+    assert!(is_loopback_host("localhost:8000"));
+    assert!(is_loopback_host("::1"));
+    assert!(is_loopback_host("[::1]:8000"));
+    assert!(!is_loopback_host("0.0.0.0"));
+    assert!(!is_loopback_host("192.168.1.10"));
+    assert!(!is_loopback_host("evil.example.com"));
+
+    // Non-loopback bind guard
+    assert!(validate_http_bind_security("127.0.0.1", false, false).is_ok());
+    assert!(validate_http_bind_security("localhost", false, false).is_ok());
+    assert!(validate_http_bind_security("::1", false, false).is_ok());
+    assert!(validate_http_bind_security("0.0.0.0", false, false).is_err());
+    assert!(validate_http_bind_security("192.168.1.5", false, false).is_err());
+    assert!(validate_http_bind_security("0.0.0.0", true, false).is_ok());
+    assert!(validate_http_bind_security("0.0.0.0", false, true).is_ok());
+
+    // Origin validation
+    assert!(validate_origin_header(None, &[]));
+    assert!(validate_origin_header(Some("http://localhost:3000"), &[]));
+    assert!(validate_origin_header(Some("http://127.0.0.1:8000"), &[]));
+    assert!(validate_origin_header(Some("http://[::1]:5173"), &[]));
+    assert!(!validate_origin_header(
+        Some("https://evil.example.com"),
+        &[]
+    ));
+    assert!(!validate_origin_header(Some("null"), &[]));
+    assert!(!validate_origin_header(Some("javascript:alert(1)"), &[]));
+    assert!(validate_origin_header(
+        Some("https://app.example.com"),
+        &["https://app.example.com".to_string()]
+    ));
+
+    // Host validation
+    assert!(validate_host_header(Some("127.0.0.1:8000"), &[]));
+    assert!(validate_host_header(Some("localhost:8000"), &[]));
+    assert!(!validate_host_header(Some("evil.example.com"), &[]));
+    assert!(!validate_host_header(None, &[]));
+    assert!(validate_host_header(
+        Some("mcp.internal:8000"),
+        &["mcp.internal".to_string()]
+    ));
+}
+
+#[tokio::test]
+async fn test_http_transport_origin_host_api_key_and_body_limit() {
+    let server = AudibleMcpServer::new().with_lazy(true);
+    let router = build_http_router_with_config(
+        server,
+        HttpRouterConfig {
+            bearer_token: Some("my-secret-key".into()),
+            allowed_origins: vec!["https://trusted.example.com".into()],
+            allowed_hosts: vec!["mcp.trusted.local".into()],
+            cancellation_token: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let http = reqwest::Client::new();
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "test-http-client", "version": "1.0.0" }
+        }
+    });
+
+    // 1. Disallowed Origin rejected with 403
+    let bad_origin = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Origin", "https://evil.example.com")
+        .header("Authorization", "Bearer my-secret-key")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), 403);
+
+    // 2. Disallowed Host rejected with 403 (DNS-rebinding defense)
+    let bad_host = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Host", "rebind.evil.example")
+        .header("Authorization", "Bearer my-secret-key")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), 403);
+
+    // 3. Allowed Origin + X-API-Key succeeds
+    let ok_origin = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Origin", "https://trusted.example.com")
+        .header("X-API-Key", "my-secret-key")
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_origin.status(), 200);
+
+    // 4. Oversized body (> MAX_HTTP_BODY_BYTES) rejected with 413
+    let huge_body = vec![b'a'; MAX_HTTP_BODY_BYTES + 1024];
+    let too_large = http
+        .post(format!("http://{addr}/mcp"))
+        .header("Authorization", "Bearer my-secret-key")
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json, text/event-stream")
+        .body(huge_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), 413);
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn test_mcp_tools_expose_annotations() {
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server = AudibleMcpServer::new();
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("connect MCP client");
+    let tools = client.list_all_tools().await.expect("list_all_tools");
+    assert_eq!(tools.len(), 58);
+
+    // Every tool should carry ToolAnnotations
+    for tool in &tools {
+        assert!(
+            tool.annotations.is_some(),
+            "tool '{}' is missing ToolAnnotations",
+            tool.name
+        );
+    }
+
+    let get_lib = tools.iter().find(|t| t.name == "get_library").unwrap();
+    let get_lib_ann = get_lib.annotations.as_ref().unwrap();
+    assert_eq!(get_lib_ann.read_only_hint, Some(true));
+    assert_eq!(get_lib_ann.destructive_hint, Some(false));
+
+    let del_col = tools
+        .iter()
+        .find(|t| t.name == "delete_collection")
+        .unwrap();
+    let del_col_ann = del_col.annotations.as_ref().unwrap();
+    assert_eq!(del_col_ann.read_only_hint, Some(false));
+    assert_eq!(del_col_ann.destructive_hint, Some(true));
+
+    client.cancel().await.expect("cancel");
+    server_handle.abort();
 }

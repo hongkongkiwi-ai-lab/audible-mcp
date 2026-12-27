@@ -1,9 +1,11 @@
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use rmcp::ServiceExt;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use audible_mcp::auth::{
@@ -15,7 +17,9 @@ use audible_mcp::client::{AudibleClient, WhispersyncSyncRequest, parse_hms_to_ms
 use audible_mcp::crypto::AuthFileFormat;
 use audible_mcp::locale::Locale;
 use audible_mcp::player::AudioPlayerHandle;
-use audible_mcp::server::{AudibleMcpServer, build_http_router};
+use audible_mcp::server::{
+    AudibleMcpServer, HttpRouterConfig, build_http_router_with_config, validate_http_bind_security,
+};
 
 #[derive(Parser)]
 #[command(
@@ -70,6 +74,35 @@ enum Commands {
         /// (accepts `Authorization: Bearer <key>` or `X-API-Key: <key>`).
         #[arg(long = "api-key", visible_alias = "bearer-token", env = "MCP_API_KEY")]
         api_key: Option<String>,
+        /// Allow binding HTTP transport to a non-loopback address without --api-key / MCP_API_KEY.
+        #[arg(long, env = "MCP_ALLOW_UNAUTHENTICATED", default_value_t = false)]
+        allow_unauthenticated: bool,
+        /// Allowed Origin header values for HTTP /mcp requests (comma-separated or repeatable).
+        /// When omitted, only absent Origin or loopback origins are permitted.
+        #[arg(
+            long = "allowed-origin",
+            env = "MCP_ALLOWED_ORIGINS",
+            value_delimiter = ','
+        )]
+        allowed_origins: Vec<String>,
+        /// Additional allowed Host header values for HTTP /mcp requests (comma-separated or repeatable).
+        /// Loopback hosts are always allowed.
+        #[arg(
+            long = "allowed-host",
+            env = "MCP_ALLOWED_HOSTS",
+            value_delimiter = ','
+        )]
+        allowed_hosts: Vec<String>,
+        /// Allowed local directory for MCP file-system tools (download_companion_pdf, download_cover, player_play).
+        /// Required to enable file-system tools over HTTP transport.
+        #[arg(long, env = "AUDIBLE_MCP_ALLOWED_DIR")]
+        allowed_dir: Option<PathBuf>,
+    },
+    /// Probe the HTTP MCP server /health endpoint (for container HEALTHCHECK).
+    Healthcheck {
+        /// Health endpoint URL to check.
+        #[arg(long, default_value = "http://127.0.0.1:8000/health")]
+        url: String,
     },
     /// Interactive pure-Rust OAuth PKCE browser login for Audible.
     #[command(visible_alias = "login")]
@@ -350,12 +383,24 @@ async fn main() -> Result<()> {
                 .filter(|s| !s.is_empty())
         });
 
+    let default_allow_unauth = std::env::var("MCP_ALLOW_UNAUTHENTICATED")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let default_allowed_dir = std::env::var("AUDIBLE_MCP_ALLOWED_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
     match cli.command.unwrap_or(Commands::Serve {
         transport: Transport::Stdio,
         host: "127.0.0.1".into(),
         port: 8000,
         lazy: default_lazy,
         api_key: fallback_api_key.clone(),
+        allow_unauthenticated: default_allow_unauth,
+        allowed_origins: Vec::new(),
+        allowed_hosts: Vec::new(),
+        allowed_dir: default_allowed_dir,
     }) {
         Commands::Serve {
             transport,
@@ -363,10 +408,26 @@ async fn main() -> Result<()> {
             port,
             lazy,
             api_key,
+            allow_unauthenticated,
+            allowed_origins,
+            allowed_hosts,
+            allowed_dir,
         } => {
             let resolved_api_key = api_key.filter(|s| !s.is_empty()).or(fallback_api_key);
-            run_serve(transport, &host, port, lazy, resolved_api_key).await
+            run_serve(
+                transport,
+                &host,
+                port,
+                lazy,
+                resolved_api_key,
+                allow_unauthenticated,
+                allowed_origins,
+                allowed_hosts,
+                allowed_dir,
+            )
+            .await
         }
+        Commands::Healthcheck { url } => run_healthcheck(&url).await,
         Commands::Auth {
             locale,
             profile,
@@ -527,28 +588,89 @@ async fn main() -> Result<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_serve(
     transport: Transport,
     host: &str,
     port: u16,
     lazy: bool,
     bearer_token: Option<String>,
+    allow_unauthenticated: bool,
+    allowed_origins: Vec<String>,
+    allowed_hosts: Vec<String>,
+    allowed_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let server = AudibleMcpServer::new().with_lazy(lazy);
+    let server = AudibleMcpServer::new()
+        .with_lazy(lazy)
+        .with_allowed_dir(allowed_dir);
     match transport {
         Transport::Stdio => {
             let service = server.serve(rmcp::transport::stdio()).await?;
             service.waiting().await?;
         }
         Transport::StreamableHttp => {
+            let has_auth = bearer_token.as_deref().is_some_and(|t| !t.is_empty());
+            validate_http_bind_security(host, has_auth, allow_unauthenticated)
+                .map_err(anyhow::Error::msg)?;
             let addr = format!("{host}:{port}");
-            let router = build_http_router(server, bearer_token);
+            let cancel_token = CancellationToken::new();
+            let router = build_http_router_with_config(
+                server,
+                HttpRouterConfig {
+                    bearer_token,
+                    allowed_origins,
+                    allowed_hosts,
+                    cancellation_token: Some(cancel_token.clone()),
+                },
+            );
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             eprintln!(
                 "audible-mcp streamable-http listening on http://{addr}/mcp (health: http://{addr}/health, lazy={lazy})"
             );
-            axum::serve(listener, router).await?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown_signal(cancel_token))
+                .await?;
         }
+    }
+    Ok(())
+}
+
+async fn shutdown_signal(cancel_token: CancellationToken) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+
+    eprintln!("audible-mcp received shutdown signal, draining connections...");
+    cancel_token.cancel();
+}
+
+async fn run_healthcheck(url: &str) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Healthcheck failed with HTTP {}", resp.status());
     }
     Ok(())
 }
@@ -583,9 +705,13 @@ async fn run_auth(
     let auth_code = extract_authorization_code(&redirect_url)?;
 
     eprintln!("Exchanging authorization code and registering Audible device...");
-    let http = audible_mcp::proxy::apply_proxy(reqwest::Client::builder())
-        .map_err(anyhow::Error::msg)?
-        .build()?;
+    let http = audible_mcp::proxy::apply_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30)),
+    )
+    .map_err(anyhow::Error::msg)?
+    .build()?;
     let authenticator = register_device(&http, &session, &auth_code).await?;
 
     let (target_format, resolved_pwd) = if encrypt {
@@ -654,9 +780,13 @@ async fn run_deregister(
     password: Option<&str>,
 ) -> Result<()> {
     let (mut auth, resolved) = load_authenticator(profile, password)?;
-    let http = audible_mcp::proxy::apply_proxy(reqwest::Client::builder())
-        .map_err(anyhow::Error::msg)?
-        .build()?;
+    let http = audible_mcp::proxy::apply_proxy(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30)),
+    )
+    .map_err(anyhow::Error::msg)?
+    .build()?;
     let resp = auth.deregister(&http, all).await?;
     println!("{}", serde_json::to_string_pretty(&resp)?);
     eprintln!(

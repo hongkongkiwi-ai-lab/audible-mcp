@@ -1,10 +1,14 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 use axum::Router;
 #[cfg(not(target_arch = "wasm32"))]
 use axum::body::Body;
+#[cfg(not(target_arch = "wasm32"))]
+use axum::extract::DefaultBodyLimit;
 #[cfg(not(target_arch = "wasm32"))]
 use axum::http::{Request, StatusCode, header};
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,7 +24,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     JsonObject, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ServerCapabilities, ServerConfig, Tool,
+    ResourceContents, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,10 +35,15 @@ use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, tool, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
+use subtle::ConstantTimeEq;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::list_profiles_info;
 use crate::client::{
     AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest, parse_hms_to_ms,
+    validate_no_traversal,
 };
 use crate::error::AudibleError;
 use crate::player::AudioPlayerHandle;
@@ -518,6 +527,10 @@ pub struct AudibleMcpServer {
     player: AudioPlayerHandle,
     /// When true, `tools/list` exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`).
     lazy: bool,
+    /// When true, the server is exposed over HTTP transport and file-system tools require `allowed_dir`.
+    http_mode: bool,
+    /// Optional root directory restricting local file reads/writes in MCP tools.
+    allowed_dir: Option<PathBuf>,
 }
 
 impl Default for AudibleMcpServer {
@@ -534,6 +547,8 @@ impl AudibleMcpServer {
             client_cache: Arc::new(RwLock::new(HashMap::new())),
             player: AudioPlayerHandle::new(),
             lazy: false,
+            http_mode: false,
+            allowed_dir: None,
         }
     }
 
@@ -544,11 +559,23 @@ impl AudibleMcpServer {
             client_cache: Arc::new(RwLock::new(HashMap::new())),
             player: AudioPlayerHandle::new(),
             lazy: false,
+            http_mode: false,
+            allowed_dir: None,
         }
     }
 
     pub fn with_lazy(mut self, lazy: bool) -> Self {
         self.lazy = lazy;
+        self
+    }
+
+    pub fn with_http_mode(mut self, http_mode: bool) -> Self {
+        self.http_mode = http_mode;
+        self
+    }
+
+    pub fn with_allowed_dir(mut self, allowed_dir: Option<PathBuf>) -> Self {
+        self.allowed_dir = allowed_dir;
         self
     }
 
@@ -558,7 +585,10 @@ impl AudibleMcpServer {
 
     /// Number of lazily cached `AudibleClient` instances (0 immediately after startup).
     pub fn cached_client_count(&self) -> usize {
-        self.client_cache.read().map(|m| m.len()).unwrap_or(0)
+        self.client_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     fn resolve_client(&self, profile: Option<&str>) -> Result<Arc<AudibleClient>, McpError> {
@@ -566,16 +596,21 @@ impl AudibleMcpServer {
             return Ok(Arc::clone(c));
         }
         let key = profile.unwrap_or("").to_string();
-        if let Ok(cache) = self.client_cache.read()
-            && let Some(cached) = cache.get(&key)
         {
-            return Ok(Arc::clone(cached));
+            let cache = self.client_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return Ok(Arc::clone(cached));
+            }
         }
         let client = Arc::new(AudibleClient::from_env_or_profile(profile).map_err(to_mcp_err)?);
-        if let Ok(mut cache) = self.client_cache.write() {
-            cache.insert(key, Arc::clone(&client));
-        }
+        let mut cache = self.client_cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.insert(key, Arc::clone(&client));
         Ok(client)
+    }
+
+    pub fn resolve_mcp_path(&self, raw: &str, must_exist: bool) -> Result<PathBuf, McpError> {
+        validate_mcp_file_path(raw, self.http_mode, self.allowed_dir.as_deref(), must_exist)
+            .map_err(|msg| McpError::invalid_params(msg, None))
     }
 
     fn lazy_meta_tools() -> Vec<Tool> {
@@ -583,24 +618,146 @@ impl AudibleMcpServer {
         let describe_schema = schema_for_input::<DescribeToolParams>().expect("valid schema");
         let call_schema = schema_for_input::<CallToolMetaParams>().expect("valid schema");
 
+        let read_only_local = ToolAnnotations::new()
+            .read_only(true)
+            .destructive(false)
+            .idempotent(true)
+            .open_world(false);
+        let call_annotations = ToolAnnotations::new()
+            .read_only(false)
+            .destructive(true)
+            .idempotent(false)
+            .open_world(true);
+
         vec![
             Tool::new(
                 "search_tools",
                 "Search available Audible MCP tools by keyword (or omit query to list all tool names and short descriptions).",
                 search_schema,
-            ),
+            )
+            .annotate(read_only_local.clone()),
             Tool::new(
                 "describe_tool",
                 "Get the full description and JSON input schema for a specific Audible MCP tool by name.",
                 describe_schema,
-            ),
+            )
+            .annotate(read_only_local),
             Tool::new(
                 "call_tool",
                 "Invoke any Audible MCP tool by name with its JSON arguments.",
                 call_schema,
-            ),
+            )
+            .annotate(call_annotations),
         ]
     }
+}
+
+/// Validate a file path supplied to an MCP tool.
+///
+/// - Always blocks empty paths, null bytes, and `..` traversal components.
+/// - In HTTP transport mode (`http_mode = true`), requires `allowed_dir` to be configured.
+/// - When `allowed_dir` is set, ensures the resolved path (following symlinks on existing
+///   ancestors/targets) stays within `allowed_dir` and refuses writing through a symlink.
+pub fn validate_mcp_file_path(
+    raw: &str,
+    http_mode: bool,
+    allowed_dir: Option<&Path>,
+    must_exist: bool,
+) -> Result<PathBuf, String> {
+    let raw_path = Path::new(raw);
+    validate_no_traversal(raw_path).map_err(|e| e.to_string())?;
+
+    if http_mode && allowed_dir.is_none() {
+        return Err(
+            "Local filesystem access over HTTP transport is disabled unless an allowed directory is configured (--allowed-dir / AUDIBLE_MCP_ALLOWED_DIR)."
+                .into(),
+        );
+    }
+
+    let Some(root) = allowed_dir else {
+        return Ok(raw_path.to_path_buf());
+    };
+
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+        format!(
+            "Failed to resolve allowed directory '{}': {e}",
+            root.display()
+        )
+    })?;
+
+    let candidate = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        canonical_root.join(raw_path)
+    };
+    validate_no_traversal(&candidate).map_err(|e| e.to_string())?;
+
+    if must_exist {
+        let resolved = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("Failed to resolve path '{}': {e}", candidate.display()))?;
+        if !resolved.starts_with(&canonical_root) {
+            return Err(format!(
+                "Path '{}' escapes allowed directory '{}'",
+                raw,
+                canonical_root.display()
+            ));
+        }
+        return Ok(resolved);
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "Refusing to write through symlink '{}'",
+            candidate.display()
+        ));
+    }
+
+    let mut existing_ancestor = candidate.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while !existing_ancestor.exists() {
+        let Some(name) = existing_ancestor.file_name() else {
+            return Err(format!(
+                "Path '{}' has no existing ancestor within allowed directory",
+                raw
+            ));
+        };
+        tail.push(name);
+        existing_ancestor = existing_ancestor.parent().ok_or_else(|| {
+            format!(
+                "Path '{}' has no existing ancestor within allowed directory",
+                raw
+            )
+        })?;
+    }
+
+    let canonical_ancestor = std::fs::canonicalize(existing_ancestor).map_err(|e| {
+        format!(
+            "Failed to resolve ancestor '{}': {e}",
+            existing_ancestor.display()
+        )
+    })?;
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        return Err(format!(
+            "Path '{}' escapes allowed directory '{}'",
+            raw,
+            canonical_root.display()
+        ));
+    }
+
+    let mut resolved = canonical_ancestor;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(&canonical_root) {
+        return Err(format!(
+            "Path '{}' escapes allowed directory '{}'",
+            raw,
+            canonical_root.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 #[tool_router]
@@ -608,14 +765,26 @@ impl AudibleMcpServer {
     // --- Account & Profiles ---
 
     #[tool(
-        description = "List configured Audible profiles (~/.audible/config.toml) and auth environment variables without exposing secrets."
+        description = "List configured Audible profiles (~/.audible/config.toml) and auth environment variables without exposing secrets.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
         json_result(list_profiles_info())
     }
 
     #[tool(
-        description = "Get active Audible account details, locale, membership status, and subscription info."
+        description = "Get active Audible account details, locale, membership status, and subscription info.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_account_info(
         &self,
@@ -629,7 +798,13 @@ impl AudibleMcpServer {
     // --- Library & Books ---
 
     #[tool(
-        description = "Browse and filter your Audible library by query, author, series, genre, or completion status."
+        description = "Browse and filter your Audible library by query, author, series, genre, or completion status.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_library(
         &self,
@@ -653,7 +828,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Get full metadata for an Audible book by ASIN (checks library first, falls back to catalog). Optionally includes chapters and annotations."
+        description = "Get full metadata for an Audible book by ASIN (checks library first, falls back to catalog). Optionally includes chapters and annotations.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_book_details(
         &self,
@@ -668,7 +849,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Get chapter list, durations, start offsets, and last listening position for an owned Audible book."
+        description = "Get chapter list, durations, start offsets, and last listening position for an owned Audible book.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_book_chapters(
         &self,
@@ -683,7 +870,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Get bookmarks, notes, clips, and last position heard for an owned Audible book via FionaCDE Sidecar."
+        description = "Get bookmarks, notes, clips, and last position heard for an owned Audible book via FionaCDE Sidecar.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_book_annotations(
         &self,
@@ -698,7 +891,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Create a bookmark, note, or clip annotation for an owned Audible book in FionaCDE Sidecar."
+        description = "Create a bookmark, note, or clip annotation for an owned Audible book in FionaCDE Sidecar.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn create_book_annotation(
         &self,
@@ -723,7 +922,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Delete a bookmark, note, or clip annotation at a given position from an Audible book in FionaCDE Sidecar."
+        description = "Delete a bookmark, note, or clip annotation at a given position from an Audible book in FionaCDE Sidecar.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn delete_book_annotation(
         &self,
@@ -749,12 +954,19 @@ impl AudibleMcpServer {
     // --- Local DRM-Free Audio Player with Whispersync ---
 
     #[tool(
-        description = "Play a local DRM-free audio file (.mp3, .m4a, .m4b, .flac, .wav, .ogg) with optional automatic Whispersync start position."
+        description = "Play a local DRM-free audio file (.mp3, .m4a, .m4b, .flac, .wav, .ogg) with optional automatic Whispersync start position.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn player_play(
         &self,
         Parameters(p): Parameters<PlayerPlayParams>,
     ) -> Result<CallToolResult, McpError> {
+        let safe_path = self.resolve_mcp_path(&p.file_path, true)?;
         let mut start_ms = match (p.start_ms, p.start_hms.as_deref()) {
             (Some(ms), _) => Some(ms),
             (None, Some(hms)) => Some(parse_hms_to_ms(hms).map_err(to_mcp_err)?),
@@ -776,13 +988,7 @@ impl AudibleMcpServer {
         }
         let status = self
             .player
-            .play(
-                std::path::PathBuf::from(&p.file_path),
-                p.asin,
-                start_ms,
-                p.speed,
-                p.volume,
-            )
+            .play(safe_path, p.asin, start_ms, p.speed, p.volume)
             .map_err(to_mcp_err)?;
         json_result(json!({
             "player": status,
@@ -792,7 +998,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Pause local audio playback and optionally sync the current position back to Audible Whispersync."
+        description = "Pause local audio playback and optionally sync the current position back to Audible Whispersync.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn player_pause(
         &self,
@@ -821,14 +1033,28 @@ impl AudibleMcpServer {
         }))
     }
 
-    #[tool(description = "Resume paused local audio playback.")]
+    #[tool(
+        description = "Resume paused local audio playback.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn player_resume(&self) -> Result<CallToolResult, McpError> {
         let status = self.player.resume().map_err(to_mcp_err)?;
         json_result(json!({ "player": status }))
     }
 
     #[tool(
-        description = "Stop local audio playback and optionally push the final position back to Audible Whispersync."
+        description = "Stop local audio playback and optionally push the final position back to Audible Whispersync.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn player_stop(
         &self,
@@ -858,7 +1084,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Seek the local audio player by position_ms, position_hms ('1:23:45'), or 0-indexed chapter_index (when an ASIN is attached)."
+        description = "Seek the local audio player by position_ms, position_hms ('1:23:45'), or 0-indexed chapter_index (when an ASIN is attached).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn player_seek(
         &self,
@@ -903,7 +1135,15 @@ impl AudibleMcpServer {
         json_result(json!({ "player": status }))
     }
 
-    #[tool(description = "Set local audio playback speed (0.25 to 4.0, e.g. 1.25).")]
+    #[tool(
+        description = "Set local audio playback speed (0.25 to 4.0, e.g. 1.25).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn player_set_speed(
         &self,
         Parameters(p): Parameters<PlayerSpeedParams>,
@@ -912,7 +1152,15 @@ impl AudibleMcpServer {
         json_result(json!({ "player": status }))
     }
 
-    #[tool(description = "Set local audio playback volume (0.0 to 2.0, where 1.0 is normal).")]
+    #[tool(
+        description = "Set local audio playback volume (0.0 to 2.0, where 1.0 is normal).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     async fn player_set_volume(
         &self,
         Parameters(p): Parameters<PlayerVolumeParams>,
@@ -922,14 +1170,28 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Get current local audio player state, position, duration, speed, volume, and linked ASIN."
+        description = "Get current local audio player state, position, duration, speed, volume, and linked ASIN.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn player_status(&self) -> Result<CallToolResult, McpError> {
         let status = self.player.status().map_err(to_mcp_err)?;
         json_result(json!({ "player": status }))
     }
 
-    #[tool(description = "Mark an Audible book in your library as finished or unfinished.")]
+    #[tool(
+        description = "Mark an Audible book in your library as finished or unfinished.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn mark_book_finished(
         &self,
         Parameters(p): Parameters<MarkBookFinishedParams>,
@@ -943,7 +1205,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Update the last listening position (in milliseconds) for a book in your Audible library via Whispersync (PUT /1.0/lastpositions/{asin})."
+        description = "Update the last listening position (in milliseconds) for a book in your Audible library via Whispersync (PUT /1.0/lastpositions/{asin}).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn update_last_position(
         &self,
@@ -960,7 +1228,13 @@ impl AudibleMcpServer {
     // --- Whispersync Cross-App Location Sync ---
 
     #[tool(
-        description = "Get the full Whispersync playback location for a book (ms, seconds, H:MM:SS, percent complete, current chapter + offset, and ACR) across all Audible sync sources."
+        description = "Get the full Whispersync playback location for a book (ms, seconds, H:MM:SS, percent complete, current chapter + offset, and ACR) across all Audible sync sources.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_whispersync_position(
         &self,
@@ -975,7 +1249,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Sync a book's Whispersync playback location with Audible so other apps open at the exact same spot. Accepts position_ms, position_seconds, position_hms ('1:23:45'), or chapter_index + chapter offset, with strategy 'push', 'furthest', or 'pull'."
+        description = "Sync a book's Whispersync playback location with Audible so other apps open at the exact same spot. Accepts position_ms, position_seconds, position_hms ('1:23:45'), or chapter_index + chapter offset, with strategy 'push', 'furthest', or 'pull'.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn sync_whispersync_position(
         &self,
@@ -1001,7 +1281,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Batch-export Whispersync playback positions across your Audible library (sorted by most recently synced) for syncing with external audiobook apps."
+        description = "Batch-export Whispersync playback positions across your Audible library (sorted by most recently synced) for syncing with external audiobook apps.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_all_whispersync_positions(
         &self,
@@ -1019,7 +1305,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Export a book's bookmarks, notes, and clips as formatted Markdown with timestamps and chapter names."
+        description = "Export a book's bookmarks, notes, and clips as formatted Markdown with timestamps and chapter names.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn export_annotations_markdown(
         &self,
@@ -1034,28 +1326,44 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Download an Audible book's unencrypted companion PDF to a local file path."
+        description = "Download an Audible book's unencrypted companion PDF to a local file path.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn download_companion_pdf(
         &self,
         Parameters(p): Parameters<DownloadAssetParams>,
     ) -> Result<CallToolResult, McpError> {
+        let safe_path = self.resolve_mcp_path(&p.output_path, false)?;
         let client = self.resolve_client(p.profile.as_deref())?;
         let res = client
-            .download_companion_pdf(&p.asin, std::path::Path::new(&p.output_path))
+            .download_companion_pdf(&p.asin, &safe_path)
             .await
             .map_err(to_mcp_err)?;
         json_result(res)
     }
 
-    #[tool(description = "Download an Audible book's cover artwork image to a local file path.")]
+    #[tool(
+        description = "Download an Audible book's cover artwork image to a local file path.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn download_cover(
         &self,
         Parameters(p): Parameters<DownloadAssetParams>,
     ) -> Result<CallToolResult, McpError> {
+        let safe_path = self.resolve_mcp_path(&p.output_path, false)?;
         let client = self.resolve_client(p.profile.as_deref())?;
         let res = client
-            .download_cover(&p.asin, std::path::Path::new(&p.output_path))
+            .download_cover(&p.asin, &safe_path)
             .await
             .map_err(to_mcp_err)?;
         json_result(res)
@@ -1064,7 +1372,13 @@ impl AudibleMcpServer {
     // --- Listening History, Positions, Stats & Badges ---
 
     #[tool(
-        description = "Get books sorted by most recent listening activity with exact playback positions and timestamps."
+        description = "Get books sorted by most recent listening activity with exact playback positions and timestamps.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_listening_history(
         &self,
@@ -1082,7 +1396,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Batch-fetch exact last listening positions and timestamps for a list of Audible ASINs."
+        description = "Batch-fetch exact last listening positions and timestamps for a list of Audible ASINs.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_last_positions(
         &self,
@@ -1097,7 +1417,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Get aggregated Audible listening time stats (daily, monthly, and total)."
+        description = "Get aggregated Audible listening time stats (daily, monthly, and total).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_listening_stats(
         &self,
@@ -1115,7 +1441,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get Audible listening achievement badges and progress.")]
+    #[tool(
+        description = "Get Audible listening achievement badges and progress.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_badges(
         &self,
         Parameters(p): Parameters<ProfileOnlyParams>,
@@ -1128,7 +1462,13 @@ impl AudibleMcpServer {
     // --- Catalog & Discovery ---
 
     #[tool(
-        description = "Search the Audible store catalog by keywords, title, author, narrator, or category."
+        description = "Search the Audible store catalog by keywords, title, author, narrator, or category.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn search_catalog(
         &self,
@@ -1149,7 +1489,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Find audiobooks similar to a given ASIN.")]
+    #[tool(
+        description = "Find audiobooks similar to a given ASIN.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_similar_books(
         &self,
         Parameters(p): Parameters<GetSimilarBooksParams>,
@@ -1162,7 +1510,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get personalized Audible audiobook recommendations.")]
+    #[tool(
+        description = "Get personalized Audible audiobook recommendations.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_recommendations(
         &self,
         Parameters(p): Parameters<GetRecommendationsParams>,
@@ -1175,7 +1531,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get listener reviews for an Audible book by ASIN.")]
+    #[tool(
+        description = "Get listener reviews for an Audible book by ASIN.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_product_reviews(
         &self,
         Parameters(p): Parameters<GetProductReviewsParams>,
@@ -1192,7 +1556,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "List Audible catalog categories and browse nodes.")]
+    #[tool(
+        description = "List Audible catalog categories and browse nodes.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_categories(
         &self,
         Parameters(p): Parameters<ProfileOnlyParams>,
@@ -1204,7 +1576,15 @@ impl AudibleMcpServer {
 
     // --- Wishlist ---
 
-    #[tool(description = "List all audiobooks in your Audible wishlist.")]
+    #[tool(
+        description = "List all audiobooks in your Audible wishlist.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_wishlist(
         &self,
         Parameters(p): Parameters<ProfileOnlyParams>,
@@ -1214,7 +1594,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Add an audiobook by ASIN to your Audible wishlist.")]
+    #[tool(
+        description = "Add an audiobook by ASIN to your Audible wishlist.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn add_to_wishlist(
         &self,
         Parameters(p): Parameters<AsinParams>,
@@ -1224,7 +1612,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Remove an audiobook by ASIN from your Audible wishlist.")]
+    #[tool(
+        description = "Remove an audiobook by ASIN from your Audible wishlist.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn remove_from_wishlist(
         &self,
         Parameters(p): Parameters<AsinParams>,
@@ -1239,7 +1635,15 @@ impl AudibleMcpServer {
 
     // --- Collections (Shelves) ---
 
-    #[tool(description = "List all custom collections (shelves) in your Audible library.")]
+    #[tool(
+        description = "List all custom collections (shelves) in your Audible library.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn list_collections(
         &self,
         Parameters(p): Parameters<ProfileOnlyParams>,
@@ -1249,7 +1653,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get all books in a specific Audible collection.")]
+    #[tool(
+        description = "Get all books in a specific Audible collection.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_collection_items(
         &self,
         Parameters(p): Parameters<CollectionIdParams>,
@@ -1262,7 +1674,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Create a new custom collection (shelf) in your Audible library.")]
+    #[tool(
+        description = "Create a new custom collection (shelf) in your Audible library.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
     async fn create_collection(
         &self,
         Parameters(p): Parameters<CreateCollectionParams>,
@@ -1275,7 +1695,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Add one or more book ASINs to an Audible collection.")]
+    #[tool(
+        description = "Add one or more book ASINs to an Audible collection.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn add_to_collection(
         &self,
         Parameters(p): Parameters<CollectionItemsMutationParams>,
@@ -1288,7 +1716,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Remove one or more book ASINs from an Audible collection.")]
+    #[tool(
+        description = "Remove one or more book ASINs from an Audible collection.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn remove_from_collection(
         &self,
         Parameters(p): Parameters<CollectionItemsMutationParams>,
@@ -1301,7 +1737,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Update the name and/or description of an Audible collection.")]
+    #[tool(
+        description = "Update the name and/or description of an Audible collection.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn update_collection(
         &self,
         Parameters(p): Parameters<UpdateCollectionParams>,
@@ -1318,7 +1762,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Delete an Audible collection (shelf) by collection ID.")]
+    #[tool(
+        description = "Delete an Audible collection (shelf) by collection ID.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn delete_collection(
         &self,
         Parameters(p): Parameters<CollectionIdParams>,
@@ -1333,7 +1785,15 @@ impl AudibleMcpServer {
 
     // --- Library Management, Podcasts, Companion PDF & DRM ---
 
-    #[tool(description = "Remove an Audible Plus/AYCL or removable title from your library.")]
+    #[tool(
+        description = "Remove an Audible Plus/AYCL or removable title from your library.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn remove_from_library(
         &self,
         Parameters(p): Parameters<AsinParams>,
@@ -1346,7 +1806,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "List episodes for a podcast series by parent ASIN.")]
+    #[tool(
+        description = "List episodes for a podcast series by parent ASIN.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_podcast_episodes(
         &self,
         Parameters(p): Parameters<GetPodcastEpisodesParams>,
@@ -1359,7 +1827,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get companion PDF and supplementary material URLs for an Audible book.")]
+    #[tool(
+        description = "Get companion PDF and supplementary material URLs for an Audible book.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_companion_pdf(
         &self,
         Parameters(p): Parameters<AsinParams>,
@@ -1373,7 +1849,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Request an audiobook content license (AAXC/ADRM or AAX/MPEG) and optionally decrypt the ADRM voucher to extract key & IV."
+        description = "Request an audiobook content license (AAXC/ADRM or AAX/MPEG) and optionally decrypt the ADRM voucher to extract key & IV.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_content_license(
         &self,
@@ -1393,7 +1875,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Retrieve the 8-character hex activation bytes for decrypting legacy .aax audiobooks."
+        description = "Retrieve the 8-character hex activation bytes for decrypting legacy .aax audiobooks.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_activation_bytes(
         &self,
@@ -1409,7 +1897,15 @@ impl AudibleMcpServer {
 
     // --- Credits, Orders, Membership, Profile & Auth ---
 
-    #[tool(description = "Get Audible credit balance and subscription credit details.")]
+    #[tool(
+        description = "Get Audible credit balance and subscription credit details.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_credits(
         &self,
         Parameters(p): Parameters<ProfileOnlyParams>,
@@ -1419,7 +1915,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get recent Audible customer orders and purchase history.")]
+    #[tool(
+        description = "Get recent Audible customer orders and purchase history.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_orders(
         &self,
         Parameters(p): Parameters<GetOrdersParams>,
@@ -1432,7 +1936,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Get Audible membership status, plan details, and renewal info.")]
+    #[tool(
+        description = "Get Audible membership status, plan details, and renewal info.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_membership_info(
         &self,
         Parameters(p): Parameters<ProfileOnlyParams>,
@@ -1443,7 +1955,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Get the Amazon/Audible OAuth user profile (name, email, user_id), refreshing OAuth tokens automatically if needed."
+        description = "Get the Amazon/Audible OAuth user profile (name, email, user_id), refreshing OAuth tokens automatically if needed.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_user_profile(
         &self,
@@ -1455,7 +1973,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Refresh the stored OAuth access token using the refresh token and optionally persist it to disk."
+        description = "Refresh the stored OAuth access token using the refresh token and optionally persist it to disk.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn refresh_auth_tokens(
         &self,
@@ -1471,7 +1995,15 @@ impl AudibleMcpServer {
 
     // --- Additional Catalog & Series Discovery ---
 
-    #[tool(description = "Get detailed Audible store catalog metadata for a single product ASIN.")]
+    #[tool(
+        description = "Get detailed Audible store catalog metadata for a single product ASIN.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_catalog_product(
         &self,
         Parameters(p): Parameters<AsinParams>,
@@ -1485,7 +2017,13 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Fetch an Audible series and all its child books sorted by sequence number."
+        description = "Fetch an Audible series and all its child books sorted by sequence number.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_series_books(
         &self,
@@ -1499,7 +2037,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Browse Audible bestsellers, optionally filtered by category ID.")]
+    #[tool(
+        description = "Browse Audible bestsellers, optionally filtered by category ID.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_bestsellers(
         &self,
         Parameters(p): Parameters<BrowseChartParams>,
@@ -1516,7 +2062,15 @@ impl AudibleMcpServer {
         json_result(res)
     }
 
-    #[tool(description = "Browse Audible new releases, optionally filtered by category ID.")]
+    #[tool(
+        description = "Browse Audible new releases, optionally filtered by category ID.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
     async fn get_new_releases(
         &self,
         Parameters(p): Parameters<BrowseChartParams>,
@@ -1536,7 +2090,13 @@ impl AudibleMcpServer {
     // --- Power-user Raw API Escape Hatch ---
 
     #[tool(
-        description = "Call any read-only (GET) Audible API endpoint directly with automatic ADP request signing. Mutating/purchasing methods are disabled in MCP."
+        description = "Call any read-only (GET) Audible API endpoint directly with automatic ADP request signing. Mutating/purchasing methods are disabled in MCP.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn audible_api_request(
         &self,
@@ -1790,55 +2350,221 @@ impl ServerHandler for AudibleMcpServer {
     }
 }
 
+/// Default maximum HTTP request body size (2 MiB).
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Constant-time string comparison for bearer tokens / API keys.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+fn strip_host_port(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return rest[..end].to_string();
+        }
+        return rest.to_string();
+    }
+    // Plain IPv6 without brackets has multiple colons; don't strip its segments.
+    if trimmed.matches(':').count() > 1 {
+        return trimmed;
+    }
+    trimmed
+        .split_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or(trimmed)
+}
+
+/// Returns `true` if `host` refers to a loopback address (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = strip_host_port(host);
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    normalized
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Refuse binding the HTTP MCP server to a non-loopback address without authentication
+/// unless explicitly opted in via `--allow-unauthenticated` / `MCP_ALLOW_UNAUTHENTICATED=1`.
+pub fn validate_http_bind_security(
+    host: &str,
+    has_auth_token: bool,
+    allow_unauthenticated: bool,
+) -> Result<(), String> {
+    if !is_loopback_host(host) && !has_auth_token && !allow_unauthenticated {
+        return Err(format!(
+            "Refusing to bind HTTP MCP server to non-loopback address '{host}' without authentication. Set --api-key / MCP_API_KEY, or pass --allow-unauthenticated / MCP_ALLOW_UNAUTHENTICATED=1 to override."
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the HTTP `Host` header against loopback hosts and an optional explicit allowlist
+/// to mitigate DNS-rebinding attacks.
+pub fn validate_host_header(host_header: Option<&str>, allowed_hosts: &[String]) -> bool {
+    let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if is_loopback_host(raw) {
+        return true;
+    }
+    let normalized = strip_host_port(raw);
+    allowed_hosts.iter().any(|allowed| {
+        let a = allowed.trim();
+        !a.is_empty() && (a.eq_ignore_ascii_case(raw) || strip_host_port(a) == normalized)
+    })
+}
+
+/// Validate the HTTP `Origin` header for MCP Streamable HTTP requests.
+///
+/// - Absent `Origin` is permitted (non-browser / CLI MCP clients).
+/// - When `allowed_origins` is empty, only loopback `http://` / `https://` origins are permitted.
+/// - When `allowed_origins` is non-empty, `Origin` must match one of the configured origins.
+pub fn validate_origin_header(origin_header: Option<&str>, allowed_origins: &[String]) -> bool {
+    let Some(raw) = origin_header else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if !allowed_origins.is_empty() {
+        let normalized_origin = trimmed.trim_end_matches('/');
+        return allowed_origins.iter().any(|allowed| {
+            let a = allowed.trim().trim_end_matches('/');
+            !a.is_empty() && normalized_origin.eq_ignore_ascii_case(a)
+        });
+    }
+    is_loopback_host(host)
+}
+
+/// Configuration for the Streamable HTTP MCP Axum router.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub struct HttpRouterConfig {
+    pub bearer_token: Option<String>,
+    pub allowed_origins: Vec<String>,
+    pub allowed_hosts: Vec<String>,
+    pub cancellation_token: Option<CancellationToken>,
+}
+
 /// Build an Axum HTTP router exposing Streamable HTTP MCP at `/mcp` and health checks at `/health`.
 /// If `bearer_token` is `Some(token)`, all `/mcp` requests must include either
 /// `Authorization: Bearer <token>` or `X-API-Key: <token>`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn build_http_router(server: AudibleMcpServer, bearer_token: Option<String>) -> Router {
+    build_http_router_with_config(
+        server,
+        HttpRouterConfig {
+            bearer_token,
+            ..Default::default()
+        },
+    )
+}
+
+/// Build an Axum HTTP router with explicit Origin/Host validation, body limit, auth, and cancellation token.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn build_http_router_with_config(server: AudibleMcpServer, config: HttpRouterConfig) -> Router {
+    let server = server.with_http_mode(true);
     let lazy = server.is_lazy();
+    let mut http_cfg = StreamableHttpServerConfig::default().disable_allowed_hosts();
+    http_cfg.max_request_body_bytes = MAX_HTTP_BODY_BYTES;
+    if let Some(ct) = config.cancellation_token {
+        http_cfg = http_cfg.with_cancellation_token(ct);
+    }
+
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        http_cfg,
     );
 
-    let mcp_router = Router::new().nest_service("/mcp", service);
-    let mcp_router = if let Some(expected) = bearer_token.filter(|t| !t.is_empty()) {
-        let expected = Arc::new(expected);
-        mcp_router.layer(middleware::from_fn(
-            move |req: Request<Body>, next: Next| {
-                let expected = Arc::clone(&expected);
-                async move {
+    let allowed_origins = Arc::new(config.allowed_origins);
+    let allowed_hosts = Arc::new(config.allowed_hosts);
+    let expected_token = config.bearer_token.filter(|t| !t.is_empty()).map(Arc::new);
+
+    let mcp_router = Router::new().nest_service("/mcp", service).layer(
+        middleware::from_fn(move |req: Request<Body>, next: Next| {
+            let allowed_origins = Arc::clone(&allowed_origins);
+            let allowed_hosts = Arc::clone(&allowed_hosts);
+            let expected_token = expected_token.clone();
+            async move {
+                let host_hdr = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok());
+                if !validate_host_header(host_hdr, &allowed_hosts) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "error": "Forbidden: invalid Host header" })),
+                    )
+                        .into_response();
+                }
+
+                let origin_hdr = match req.headers().get(header::ORIGIN) {
+                    Some(v) => match v.to_str() {
+                        Ok(s) => Some(s),
+                        Err(_) => {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(json!({ "error": "Forbidden: malformed Origin header" })),
+                            )
+                                .into_response();
+                        }
+                    },
+                    None => None,
+                };
+                if !validate_origin_header(origin_hdr, &allowed_origins) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        axum::Json(json!({ "error": "Forbidden: Origin not allowed" })),
+                    )
+                        .into_response();
+                }
+
+                if let Some(expected) = expected_token {
                     let bearer_ok = req
                         .headers()
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.strip_prefix("Bearer "))
-                        .map(|tok| tok == expected.as_str())
+                        .map(|tok| constant_time_eq(tok, expected.as_str()))
                         .unwrap_or(false);
                     let api_key_ok = req
                         .headers()
                         .get("x-api-key")
                         .and_then(|v| v.to_str().ok())
-                        .map(|tok| tok == expected.as_str())
+                        .map(|tok| constant_time_eq(tok, expected.as_str()))
                         .unwrap_or(false);
-                    if bearer_ok || api_key_ok {
-                        next.run(req).await
-                    } else {
-                        (
+                    if !bearer_ok && !api_key_ok {
+                        return (
                             StatusCode::UNAUTHORIZED,
                             axum::Json(
                                 json!({ "error": "Unauthorized: invalid or missing API key / Bearer token" }),
                             ),
                         )
-                            .into_response()
+                            .into_response();
                     }
                 }
-            },
-        ))
-    } else {
-        mcp_router
-    };
+
+                next.run(req).await
+            }
+        }),
+    );
 
     let health_router = Router::new().route(
         "/health",
@@ -1852,5 +2578,7 @@ pub fn build_http_router(server: AudibleMcpServer, bearer_token: Option<String>)
         }),
     );
 
-    health_router.merge(mcp_router)
+    health_router
+        .merge(mcp_router)
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
 }

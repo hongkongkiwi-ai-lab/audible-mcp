@@ -403,10 +403,13 @@ impl AudibleClient {
         resolved: Option<&ResolvedAuthConfig>,
     ) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
-        let http =
-            crate::proxy::apply_proxy(reqwest::Client::builder().timeout(Duration::from_secs(30)))
-                .map_err(AudibleError::InvalidInput)?
-                .build()?;
+        let http = crate::proxy::apply_proxy(
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(30)),
+        )
+        .map_err(AudibleError::InvalidInput)?
+        .build()?;
         #[cfg(target_arch = "wasm32")]
         let http = reqwest::Client::builder().build()?;
         let api_base_url = auth.locale.api_base_url();
@@ -462,18 +465,58 @@ impl AudibleClient {
         self.auth.read().await.clone()
     }
 
-    fn build_url(&self, path: &str, params: &[(String, String)]) -> Result<Url> {
-        let mut url = if path.starts_with("http://") || path.starts_with("https://") {
-            Url::parse(path)?
+    pub fn build_url(&self, path: &str, params: &[(String, String)]) -> Result<Url> {
+        let trimmed_ws = path.trim();
+        if trimmed_ws.is_empty() {
+            return Err(AudibleError::InvalidInput(
+                "API path must not be empty".into(),
+            ));
+        }
+        if path.chars().any(|c| c.is_control()) {
+            return Err(AudibleError::InvalidInput(
+                "API path must not contain control characters".into(),
+            ));
+        }
+        let lower = trimmed_ws.to_ascii_lowercase();
+        if trimmed_ws.contains("://")
+            || trimmed_ws.starts_with("//")
+            || lower.starts_with("http:")
+            || lower.starts_with("https:")
+            || lower.starts_with("file:")
+            || lower.starts_with("ftp:")
+            || lower.starts_with("data:")
+            || trimmed_ws.contains('@')
+            || trimmed_ws.contains('\\')
+            || trimmed_ws.contains("..")
+            || lower.contains("%2e%2e")
+            || trimmed_ws.contains('#')
+        {
+            return Err(AudibleError::InvalidInput(format!(
+                "Invalid API path '{path}': only relative Audible API paths are permitted"
+            )));
+        }
+
+        let trimmed = trimmed_ws.trim_start_matches('/');
+        if trimmed.is_empty() {
+            return Err(AudibleError::InvalidInput(
+                "API path must not be empty".into(),
+            ));
+        }
+        let versioned = if trimmed.starts_with("1.0/") || trimmed.starts_with("0.0/") {
+            trimmed.to_string()
         } else {
-            let trimmed = path.trim_start_matches('/');
-            let versioned = if trimmed.starts_with("1.0/") || trimmed.starts_with("0.0/") {
-                trimmed.to_string()
-            } else {
-                format!("1.0/{trimmed}")
-            };
-            Url::parse(&format!("{}/{versioned}", self.api_base_url))?
+            format!("1.0/{trimmed}")
         };
+        let base_url = Url::parse(&self.api_base_url)?;
+        let mut url = Url::parse(&format!("{}/{versioned}", self.api_base_url))?;
+        if url.scheme() != base_url.scheme()
+            || url.host_str() != base_url.host_str()
+            || url.port_or_known_default() != base_url.port_or_known_default()
+        {
+            return Err(AudibleError::InvalidInput(format!(
+                "Invalid API path '{path}': resolved URL host mismatch"
+            )));
+        }
         if !params.is_empty() {
             let mut pairs = url.query_pairs_mut();
             for (k, v) in params {
@@ -483,16 +526,24 @@ impl AudibleClient {
         Ok(url)
     }
 
-    /// Execute an ADP-signed HTTP request against the Audible API.
-    pub async fn signed_request(
+    fn build_sidecar_url(&self, params: &[(String, String)]) -> Result<Url> {
+        let mut url = Url::parse(&self.sidecar_url)?;
+        if !params.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in params {
+                pairs.append_pair(k, v);
+            }
+        }
+        Ok(url)
+    }
+
+    async fn signed_request_url(
         &self,
         method: Method,
-        path: &str,
-        params: &[(String, String)],
+        url: Url,
         body: Option<&Value>,
         extra_headers: &[(&str, &str)],
     ) -> Result<Value> {
-        let url = self.build_url(path, params)?;
         let path_and_query = match url.query() {
             Some(q) => format!("{}?{q}", url.path()),
             None => url.path().to_string(),
@@ -543,6 +594,32 @@ impl AudibleClient {
             return Ok(json!({}));
         }
         Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// Execute an ADP-signed HTTP request against the Audible API.
+    pub async fn signed_request(
+        &self,
+        method: Method,
+        path: &str,
+        params: &[(String, String)],
+        body: Option<&Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let url = self.build_url(path, params)?;
+        self.signed_request_url(method, url, body, extra_headers)
+            .await
+    }
+
+    async fn signed_sidecar_request(
+        &self,
+        method: Method,
+        params: &[(String, String)],
+        body: Option<&Value>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let url = self.build_sidecar_url(params)?;
+        self.signed_request_url(method, url, body, extra_headers)
+            .await
     }
 
     // ------------------------------------------------------------------
@@ -862,7 +939,7 @@ impl AudibleClient {
             ("key".into(), asin.to_string()),
         ];
         let raw = self
-            .signed_request(Method::GET, &self.sidecar_url, &params, None, &[])
+            .signed_sidecar_request(Method::GET, &params, None, &[])
             .await?;
 
         let payload = raw.get("payload").unwrap_or(&raw);
@@ -971,7 +1048,7 @@ impl AudibleClient {
             ("key".into(), asin.to_string()),
         ];
         let existing = self
-            .signed_request(Method::GET, &self.sidecar_url, &params, None, &[])
+            .signed_sidecar_request(Method::GET, &params, None, &[])
             .await
             .unwrap_or_else(|_| json!({"payload": {"records": []}}));
 
@@ -1016,7 +1093,7 @@ impl AudibleClient {
             "payload": Value::Object(payload_obj),
         });
         let resp = self
-            .signed_request(Method::POST, &self.sidecar_url, &params, Some(&body), &[])
+            .signed_sidecar_request(Method::POST, &params, Some(&body), &[])
             .await?;
 
         Ok(json!({
@@ -1060,7 +1137,7 @@ impl AudibleClient {
             ("key".into(), asin.to_string()),
         ];
         let existing = self
-            .signed_request(Method::GET, &self.sidecar_url, &params, None, &[])
+            .signed_sidecar_request(Method::GET, &params, None, &[])
             .await?;
 
         let mut payload_obj = existing
@@ -1100,7 +1177,7 @@ impl AudibleClient {
             "payload": Value::Object(payload_obj),
         });
         let resp = self
-            .signed_request(Method::POST, &self.sidecar_url, &params, Some(&body), &[])
+            .signed_sidecar_request(Method::POST, &params, Some(&body), &[])
             .await?;
 
         Ok(json!({
@@ -1620,6 +1697,7 @@ impl AudibleClient {
         asin: &str,
         output_path: &std::path::Path,
     ) -> Result<Value> {
+        validate_no_traversal(output_path)?;
         let info = self.get_companion_pdf(asin).await?;
         let url = info
             .get("pdf_url")
@@ -1664,6 +1742,7 @@ impl AudibleClient {
 
     /// Download a book's cover artwork image to a local file path.
     pub async fn download_cover(&self, asin: &str, output_path: &std::path::Path) -> Result<Value> {
+        validate_no_traversal(output_path)?;
         let details = self.get_book_details(asin, false, false).await?;
         let url = details
             .get("cover_url")
@@ -2888,4 +2967,26 @@ impl AudibleClient {
         self.signed_request(verb, path, &query_pairs, body, &[])
             .await
     }
+}
+
+/// Reject empty paths, null bytes, and parent-directory (`..`) path traversal components.
+pub fn validate_no_traversal(path: &std::path::Path) -> Result<()> {
+    let raw = path.as_os_str();
+    if raw.is_empty() {
+        return Err(AudibleError::InvalidInput("Path must not be empty".into()));
+    }
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err(AudibleError::InvalidInput(
+            "Path must not contain null bytes".into(),
+        ));
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(AudibleError::InvalidInput(format!(
+                "Path traversal ('..') is not allowed: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
 }
