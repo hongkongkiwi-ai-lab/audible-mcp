@@ -420,13 +420,13 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
 
     let client = ().serve(client_io).await.expect("connect MCP client");
 
-    // 1. Verify all 60 tools are exposed in eager mode (purchasing tools removed)
+    // 1. Verify all 62 tools are exposed in eager mode (purchasing tools removed)
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         tool_names.len(),
-        60,
-        "expected 60 tools, got {}: {:?}",
+        62,
+        "expected 62 tools, got {}: {:?}",
         tool_names.len(),
         tool_names
     );
@@ -469,6 +469,8 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "get_user_profile",
         "refresh_auth_tokens",
         "get_library",
+        "edit_books",
+        "download_book",
         "remove_from_library",
         "get_book_details",
         "get_book_chapters",
@@ -550,6 +552,98 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
     assert_eq!(summary_json["finished"], 1);
     assert_eq!(summary_json["in_progress"], 1);
     assert_eq!(summary_json["unstarted"], 1);
+
+    let invoke = |name: &'static str, args: Value| {
+        client.call_tool(
+            CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone()),
+        )
+    };
+    let result = invoke("get_library", json!({"query":"b002","refresh":true}))
+        .await
+        .unwrap();
+    let page: Value = serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(page["total_matching"], 1);
+    assert_eq!(page["items"][0]["asin"], "B002");
+
+    Mock::given(method("POST"))
+        .and(path("/1.0/stats/status/finished"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+    for ids in [
+        json!(["B001", "../invalid"]),
+        json!(["B001", "B001"]),
+        json!([]),
+    ] {
+        assert!(
+            invoke("edit_books", json!({"action":"mark_finished","asins":ids}))
+                .await
+                .is_err()
+        );
+    }
+    let edited = invoke(
+        "edit_books",
+        json!({"action":"mark_finished","asins":["B001","B002"]}),
+    )
+    .await
+    .unwrap();
+    let report: Value = serde_json::from_str(&edited.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        report["results"],
+        json!([{"asin":"B001","ok":true},{"asin":"B002","ok":true}])
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("book.aaxc");
+    for (asin, status, asset) in [
+        ("B001", "Granted", "audio"),
+        ("B002", "Denied", "audio"),
+        ("B003", "Granted", "bad"),
+    ] {
+        Mock::given(method("POST")).and(path(format!("/1.0/content/{asin}/licenserequest")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content_license":{
+                "status_code":status,"license_response":"sensitive",
+                "content_metadata":{"content_url":{"offline_url":format!("{}/{asset}?token=private",mock_server.uri())}}
+            }}))).mount(&mock_server).await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"protected audio".to_vec()))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bad"))
+        .respond_with(ResponseTemplate::new(403).set_body_string("private"))
+        .mount(&mock_server)
+        .await;
+    let link = invoke("download_book", json!({"asin":"B001"}))
+        .await
+        .unwrap();
+    let link: Value = serde_json::from_str(&link.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(
+        link["download_url"],
+        format!("{}/audio?token=private", mock_server.uri())
+    );
+    assert!(!link.to_string().contains("sensitive"));
+    for asin in ["B002", "B003"] {
+        let err = invoke("download_book", json!({"asin":asin,"output_path":dest}))
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().contains("private"));
+        assert!(!dest.exists());
+    }
+    let saved = invoke("download_book", json!({"asin":"B001","output_path":dest}))
+        .await
+        .unwrap();
+    assert!(!saved.content[0].as_text().unwrap().text.contains("private"));
+    assert_eq!(std::fs::read(&dest).unwrap(), b"protected audio");
+    assert!(
+        invoke("download_book", json!({"asin":"B001","output_path":dest}))
+            .await
+            .is_err()
+    );
 
     // 4. Call tool get_listening_stats over MCP
     let call = client
@@ -1002,7 +1096,7 @@ async fn test_mcp_lazy_mode_meta_tools_and_zero_startup_io() {
         .expect("search_tools");
     let search_json: Value =
         serde_json::from_str(search_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(search_json["total_tools"], 60);
+    assert_eq!(search_json["total_tools"], 62);
     assert!(
         search_json["tools"]
             .as_array()
@@ -1754,7 +1848,7 @@ async fn test_mcp_tools_expose_annotations() {
     });
     let client = ().serve(client_io).await.expect("connect MCP client");
     let tools = client.list_all_tools().await.expect("list_all_tools");
-    assert_eq!(tools.len(), 60);
+    assert_eq!(tools.len(), 62);
 
     // Every tool should carry ToolAnnotations
     for tool in &tools {

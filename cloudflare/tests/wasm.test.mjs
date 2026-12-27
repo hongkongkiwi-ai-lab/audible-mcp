@@ -17,7 +17,7 @@ test("WASM discovery follows lazy mode changes within one isolate", async () => 
   for (const lazy of [false, true, false]) {
     const response = await handle_mcp_request(JSON.stringify(batch), undefined, undefined, undefined, lazy);
     const [tools, prompts, templates] = JSON.parse(response);
-    assert.equal(tools.result.tools.length, lazy ? 3 : 60);
+    assert.equal(tools.result.tools.length, lazy ? 3 : 62);
     assert.equal(prompts.result.prompts.length, 4);
     assert.equal(templates.result.resourceTemplates.length, 5);
   }
@@ -45,7 +45,11 @@ test("US and UK profiles route independently in eager, lazy and batched calls", 
   const hits = [];
   t.mock.method(globalThis, "fetch", async req => {
     hits.push([new URL(req.url).host,req.headers.get("x-adp-token")]);
-    return Object.defineProperty(Response.json({items:[]}),"url",{value:req.url});
+    const body = req.url.includes("/licenserequest")
+      ? {content_license:{status_code:"Granted",license_response:"private-voucher",
+          content_metadata:{content_url:{offline_url:"https://cdn.audible.com/book.aaxc"}}}}
+      : {items:[{asin:"B001",title:new URL(req.url).host}]};
+    return Object.defineProperty(Response.json(body),"url",{value:req.url});
   });
   for (const lazy of [false,true]) {
     const primary_profile = lazy ? "uk" : "us";
@@ -69,5 +73,21 @@ test("US and UK profiles route independently in eager, lazy and batched calls", 
       [lazy?"api.audible.co.uk":"api.audible.com","secret-"+primary_profile],
       ["api.audible.co.uk","secret-uk"],["api.audible.com","secret-family-us"]
     ]);
+    const calls = [
+      call(12,"get_library",{profiles:["us","uk"],query:"B001",refresh:true}),
+      call(13,"download_book",{profile:"uk",asin:"B001"}),
+      call(14,"download_book",{profile:"uk",asin:"B001",output_path:"book.aaxc"}),
+      call(15,"edit_books",{profile:"family-us",action:"add_to_wishlist",asins:["B001"]}),
+    ];
+    const results = JSON.parse(await handle_mcp_request(JSON.stringify(calls),
+      JSON.stringify({primary_profile,worker_profiles}),undefined,undefined,lazy));
+    const value = i => JSON.parse(results[i].result.content[0].text);
+    assert.deepEqual(value(0).libraries.map(p=>[p.profile,p.items[0].title]),
+      [["us","api.audible.com"],["uk","api.audible.co.uk"]]);
+    assert.equal(value(1).download_url,"https://cdn.audible.com/book.aaxc");
+    assert.doesNotMatch(JSON.stringify(results), /private-voucher|secret-/);
+    assert.equal(results[2].error.code,-32602);
+    assert.equal(value(3).results[0].ok,true);
+    assert.deepEqual(hits.splice(0).map(h=>h[1]),["secret-us","secret-uk","secret-uk","secret-family-us"]);
   }
 });

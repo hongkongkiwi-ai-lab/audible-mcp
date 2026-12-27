@@ -129,7 +129,7 @@ export function search(all: Tool[], query = "", cursor = 0) {
         description:
           t.description +
           (t.name === "get_library"
-            ? " Returns items, total_matching. status: in_progress, finished, unstarted."
+            ? " Returns items, total_matching. With profiles, returns libraries (one page per profile). status: in_progress, finished, unstarted."
             : ""),
       };
     }),

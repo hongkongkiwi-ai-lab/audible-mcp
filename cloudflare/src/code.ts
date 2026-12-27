@@ -117,7 +117,7 @@ export async function codeRequest(
         const reply = JSON.parse(raw);
         if (msg.method === "initialize" && reply.result)
           reply.result.instructions =
-            "Search Audible read signatures, then execute JS with audible.<name>({profile,...}). Return only relevant fields. Use ?mode=lazy for edits.";
+            "Search Audible read signatures, then execute JS with audible.<name>({profile,...}). Return only relevant fields. Use ?mode=lazy for edits and book downloads.";
         responses.push(reply);
       }
       continue;
@@ -167,6 +167,10 @@ export async function codeRequest(
                       params.limit > 100)
                   )
                     throw Error();
+                  if (name === "get_library" && Array.isArray(params.profiles)) {
+                    remaining -= Math.max(0, params.profiles.length - 1);
+                    if (remaining < 0) throw Error("Read unavailable");
+                  }
                   const reply = await rpc("tools/call", {
                     name,
                     arguments: params,

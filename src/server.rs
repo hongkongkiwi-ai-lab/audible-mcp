@@ -129,7 +129,12 @@ pub struct ProfileOnlyParams {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct GetLibraryParams {
-    /// Case-insensitive text search across title, subtitle, authors, narrators, and series.
+    /// Search up to six named profiles instead of profile. Pagination applies separately to each library.
+    pub profiles: Option<Vec<String>>,
+    /// Bypass the short-lived library cache.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Case-insensitive text search across ASIN, title, subtitle, authors, narrators, and series.
     pub query: Option<String>,
     /// Filter by author name (substring match).
     pub author: Option<String>,
@@ -236,6 +241,33 @@ pub struct GetAllWhispersyncPositionsParams {
     /// Max books to return (default 100).
     pub limit: Option<usize>,
     /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DownloadBookParams {
+    pub asin: String,
+    /// High (default) or Normal.
+    pub quality: Option<String>,
+    /// Native MCP only. Omit to receive a temporary private download URL.
+    pub output_path: Option<String>,
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryEdit {
+    MarkFinished,
+    MarkUnfinished,
+    AddToWishlist,
+    RemoveFromWishlist,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct EditBooksParams {
+    pub action: LibraryEdit,
+    /// One to twenty distinct book ASINs on the same profile.
+    pub asins: Vec<String>,
     pub profile: Option<String>,
 }
 
@@ -1057,7 +1089,7 @@ impl AudibleMcpServer {
     // --- Library & Books ---
 
     #[tool(
-        description = "Browse and filter your Audible library by query, author, series, genre, or completion status.",
+        description = "Search one or several Audible libraries by ASIN, title, author, narrator, series, genre or completion status. Use profiles for per-account results.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1069,7 +1101,6 @@ impl AudibleMcpServer {
         &self,
         Parameters(p): Parameters<GetLibraryParams>,
     ) -> Result<CallToolResult, McpError> {
-        let client = self.resolve_client(p.profile.as_deref())?;
         let q = LibraryQuery {
             query: p.query,
             author: p.author,
@@ -1082,8 +1113,117 @@ impl AudibleMcpServer {
             limit: p.limit.unwrap_or(50),
             offset: p.offset,
         };
-        let res = client.get_library(&q).await.map_err(to_mcp_err)?;
-        json_result(res)
+        if let Some(profiles) = p.profiles {
+            if p.profile.is_some()
+                || profiles.is_empty()
+                || profiles.len() > 6
+                || self.fixed_client.is_some()
+            {
+                return Err(McpError::invalid_params(
+                    "Use profiles alone with 1–6 named accounts on a multi-profile server",
+                    None,
+                ));
+            }
+            let mut libraries = Vec::new();
+            for (index, name) in profiles.iter().enumerate() {
+                if name.trim().is_empty() || profiles[..index].contains(name) {
+                    return Err(McpError::invalid_params(
+                        "Use distinct nonempty profile names",
+                        None,
+                    ));
+                }
+                let client = self.resolve_client(Some(name))?;
+                if p.refresh {
+                    client.clear_cache().await;
+                }
+                let mut page = client.get_library(&q).await.map_err(to_mcp_err)?;
+                page["profile"] = json!(name);
+                libraries.push(page);
+            }
+            return json_result(json!({"libraries":libraries}));
+        }
+        let client = self.resolve_client(p.profile.as_deref())?;
+        if p.refresh {
+            client.clear_cache().await;
+        }
+        json_result(client.get_library(&q).await.map_err(to_mcp_err)?)
+    }
+
+    #[tool(
+        description = "Mark books finished or unfinished, or add/remove wishlist entries for one profile. Returns per-book outcomes. Does not buy or delete books.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn edit_books(
+        &self,
+        Parameters(p): Parameters<EditBooksParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if !(1..=20).contains(&p.asins.len()) {
+            return Err(McpError::invalid_params("Expected 1–20 ASINs", None));
+        }
+        for (index, asin) in p.asins.iter().enumerate() {
+            if validate_path_segment(asin, "asin").map_err(to_mcp_err)? != asin
+                || p.asins[..index].contains(asin)
+            {
+                return Err(McpError::invalid_params(
+                    "Use distinct ASINs without surrounding spaces",
+                    None,
+                ));
+            }
+        }
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let mut results = Vec::new();
+        for asin in p.asins {
+            let outcome = match p.action {
+                LibraryEdit::MarkFinished => client.mark_book_finished(&asin, true).await,
+                LibraryEdit::MarkUnfinished => client.mark_book_finished(&asin, false).await,
+                LibraryEdit::AddToWishlist => client.add_to_wishlist(&asin).await,
+                LibraryEdit::RemoveFromWishlist => client.remove_from_wishlist(&asin).await,
+            };
+            results.push(match outcome {
+                Ok(_) => json!({"asin":asin,"ok":true}),
+                Err(AudibleError::ApiStatus { status, .. }) => {
+                    json!({"asin":asin,"ok":false,"status":status})
+                }
+                Err(_) => json!({"asin":asin,"ok":false,"error":"Could not confirm change"}),
+            });
+        }
+        json_result(json!({"results":results}))
+    }
+
+    #[tool(
+        description = "Download an Audible audiobook with its existing protection. Returns a private expiring link unless a native MCP output_path is supplied. Never share the link.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn download_book(
+        &self,
+        Parameters(p): Parameters<DownloadBookParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let output = p
+            .output_path
+            .as_deref()
+            .map(|path| self.resolve_mcp_path(path, false))
+            .transpose()?;
+        let client = self.resolve_client(p.profile.as_deref())?;
+        json_result(
+            client
+                .download_book(
+                    &p.asin,
+                    p.quality.as_deref().unwrap_or("High"),
+                    output.as_deref(),
+                )
+                .await
+                .map_err(to_mcp_err)?,
+        )
     }
 
     #[tool(
