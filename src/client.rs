@@ -11,8 +11,8 @@ use url::Url;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::audiobook::{
-    AudioFormat, DecryptKey, ffmpeg_args, ffmpeg_program, run_ffmpeg, validate_bitrate,
-    validate_output_args,
+    AudioFormat, DecryptKey, ffmpeg_args, ffmpeg_args_with_native_vorbis, ffmpeg_program,
+    run_ffmpeg, validate_bitrate, validate_output_args,
 };
 use crate::auth::{Authenticator, ResolvedAuthConfig, load_authenticator};
 use crate::crypto::{decrypt_adrm_voucher, extract_activation_bytes, sign_request};
@@ -2932,9 +2932,89 @@ impl AudibleClient {
             .prefix(".audible-mcp-")
             .tempdir_in(temp_parent)?;
 
-        let (chosen_drm, license, decrypt_key) = self
-            .acquire_audiobook_license(asin, quality, drm_type)
-            .await?;
+        let requested = drm_type.unwrap_or("auto").trim().to_ascii_lowercase();
+        let requested = match requested.as_str() {
+            "" | "auto" => "auto",
+            "adrm" | "aaxc" => "Adrm",
+            "mpeg" | "aax" => "Mpeg",
+            other => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported drm_type '{other}'. Expected 'auto', 'Adrm', or 'Mpeg'"
+                )));
+            }
+        };
+        let temp_path = temp_dir.path();
+        match requested {
+            "Adrm" => {
+                self.try_download_audiobook_drm(
+                    asin,
+                    quality,
+                    format,
+                    bitrate.as_deref(),
+                    "Adrm",
+                    output,
+                    temp_path,
+                )
+                .await
+            }
+            "Mpeg" => {
+                self.try_download_audiobook_drm(
+                    asin,
+                    quality,
+                    format,
+                    bitrate.as_deref(),
+                    "Mpeg",
+                    output,
+                    temp_path,
+                )
+                .await
+            }
+            "auto" => match self
+                .try_download_audiobook_drm(
+                    asin,
+                    quality,
+                    format,
+                    bitrate.as_deref(),
+                    "Adrm",
+                    output,
+                    temp_path,
+                )
+                .await
+            {
+                Ok(result) => Ok(result),
+                Err(adrm_err) => match self
+                    .try_download_audiobook_drm(
+                        asin,
+                        quality,
+                        format,
+                        bitrate.as_deref(),
+                        "Mpeg",
+                        output,
+                        temp_path,
+                    )
+                    .await
+                {
+                    Ok(result) => Ok(result),
+                    Err(_) => Err(adrm_err),
+                },
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    async fn try_download_audiobook_drm(
+        &self,
+        asin: &str,
+        quality: &str,
+        format: AudioFormat,
+        bitrate: Option<&str>,
+        drm: &str,
+        output: &std::path::Path,
+        temp_path: &std::path::Path,
+    ) -> Result<Value> {
+        let (license, decrypt_key) = self.acquire_audiobook_license(asin, quality, drm).await?;
         let raw_url = license
             .pointer("/license/content_license/content_metadata/content_url/offline_url")
             .and_then(Value::as_str)
@@ -2948,26 +3028,35 @@ impl AudibleClient {
             )
             .and_then(Value::as_u64);
 
-        let input_name = if chosen_drm == "Adrm" {
+        let input_name = if drm == "Adrm" {
             "input.aaxc"
         } else {
             "input.aax"
         };
-        let input_path = temp_dir.path().join(input_name);
+        let input_path = temp_path.join(input_name);
         self.save_book(url, &input_path, expected_size).await?;
 
-        let temp_output = temp_dir
-            .path()
-            .join(format!("output.{}", format.extension()));
-        let args = ffmpeg_args(
-            &input_path,
-            &temp_output,
-            &decrypt_key,
-            format,
-            bitrate.as_deref(),
-        )?;
+        let temp_output = temp_path.join(format!("output.{}", format.extension()));
+        let args = ffmpeg_args(&input_path, &temp_output, &decrypt_key, format, bitrate)?;
         let ffmpeg = ffmpeg_program();
-        run_ffmpeg(&ffmpeg, &args).await?;
+        match run_ffmpeg(&ffmpeg, &args).await {
+            Ok(()) => {}
+            Err(AudibleError::Tool(message))
+                if format == AudioFormat::Ogg
+                    && message.contains("Unknown encoder")
+                    && message.contains("libvorbis") =>
+            {
+                let fallback = ffmpeg_args_with_native_vorbis(
+                    &input_path,
+                    &temp_output,
+                    &decrypt_key,
+                    format,
+                    bitrate,
+                )?;
+                run_ffmpeg(&ffmpeg, &fallback).await?;
+            }
+            Err(err) => return Err(err),
+        }
         run_ffmpeg(&ffmpeg, &validate_output_args(&temp_output)).await?;
 
         let meta = std::fs::metadata(&temp_output)?;
@@ -2987,7 +3076,7 @@ impl AudibleClient {
         Ok(json!({
             "asin": asin,
             "quality": license["quality"],
-            "drm_type": chosen_drm,
+            "drm_type": drm,
             "format": format.as_str(),
             "bitrate": bitrate,
             "output_path": output,
@@ -3015,75 +3104,63 @@ impl AudibleClient {
         &self,
         asin: &str,
         quality: &str,
-        drm_type: Option<&str>,
-    ) -> Result<(String, Value, DecryptKey)> {
-        let requested = drm_type.unwrap_or("auto").trim().to_ascii_lowercase();
-        let requested = match requested.as_str() {
-            "" | "auto" => "auto",
-            "adrm" | "aaxc" => "Adrm",
-            "mpeg" | "aax" => "Mpeg",
-            other => {
-                return Err(AudibleError::InvalidInput(format!(
-                    "Unsupported drm_type '{other}'. Expected 'auto', 'Adrm', or 'Mpeg'"
-                )));
-            }
-        };
-
-        if requested != "Mpeg" {
-            match self.get_content_license(asin, quality, "Adrm", true).await {
-                Ok(license) => {
-                    let granted = license
-                        .pointer("/license/content_license/status_code")
-                        .and_then(Value::as_str)
-                        == Some("Granted");
-                    if granted {
-                        match adrm_key_from_license(&license) {
-                            Ok(Some(decrypt_key)) => {
-                                return Ok(("Adrm".into(), license, decrypt_key));
-                            }
-                            Ok(None) if requested == "Adrm" => {
-                                let detail = license
-                                    .get("voucher_decrypt_error")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("Audible did not return a usable ADRM voucher");
-                                return Err(AudibleError::Auth(format!(
-                                    "Could not decrypt ADRM audio voucher: {detail}"
-                                )));
-                            }
-                            Ok(None) => {}
-                            Err(err) if requested == "Adrm" => return Err(err),
-                            Err(_) => {}
-                        }
-                    } else if requested == "Adrm" {
-                        return Err(AudibleError::Auth(
-                            "Audible did not grant this profile a download license for this book"
-                                .into(),
-                        ));
-                    }
+        drm: &str,
+    ) -> Result<(Value, DecryptKey)> {
+        match drm {
+            "Adrm" => {
+                let license = self
+                    .get_content_license(asin, quality, "Adrm", true)
+                    .await?;
+                let granted = license
+                    .pointer("/license/content_license/status_code")
+                    .and_then(Value::as_str)
+                    == Some("Granted");
+                if !granted {
+                    return Err(AudibleError::Auth(
+                        "Audible did not grant this profile a download license for this book"
+                            .into(),
+                    ));
                 }
-                Err(err) if requested == "Adrm" => return Err(err),
-                Err(_) => {}
+                let decrypt_key = match adrm_key_from_license(&license) {
+                    Ok(Some(key)) => key,
+                    Ok(None) => {
+                        let detail = license
+                            .get("voucher_decrypt_error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Audible did not return a usable ADRM voucher");
+                        return Err(AudibleError::Auth(format!(
+                            "Could not decrypt ADRM audio voucher: {detail}"
+                        )));
+                    }
+                    Err(err) => return Err(err),
+                };
+                Ok((license, decrypt_key))
             }
+            "Mpeg" => {
+                let license = self
+                    .get_content_license(asin, quality, "Mpeg", false)
+                    .await?;
+                let granted = license
+                    .pointer("/license/content_license/status_code")
+                    .and_then(Value::as_str)
+                    == Some("Granted");
+                if !granted {
+                    return Err(AudibleError::Auth(
+                        "Audible did not grant this profile a download license for this book"
+                            .into(),
+                    ));
+                }
+                let activation = self.get_activation_bytes(false, false).await?;
+                let bytes = activation
+                    .get("activation_bytes")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        AudibleError::Auth("Activation bytes were not returned".into())
+                    })?;
+                Ok((license, DecryptKey::activation_bytes(bytes)?))
+            }
+            _ => unreachable!("validated by download_audiobook"),
         }
-
-        let license = self
-            .get_content_license(asin, quality, "Mpeg", false)
-            .await?;
-        let granted = license
-            .pointer("/license/content_license/status_code")
-            .and_then(Value::as_str)
-            == Some("Granted");
-        if !granted {
-            return Err(AudibleError::Auth(
-                "Audible did not grant this profile a download license for this book".into(),
-            ));
-        }
-        let activation = self.get_activation_bytes(false, false).await?;
-        let bytes = activation
-            .get("activation_bytes")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AudibleError::Auth("Activation bytes were not returned".into()))?;
-        Ok(("Mpeg".into(), license, DecryptKey::activation_bytes(bytes)?))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

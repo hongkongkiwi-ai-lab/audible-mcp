@@ -2540,7 +2540,7 @@ async fn test_download_audiobook_decrypts_converts_and_keeps_secrets_private() {
     std::fs::write(
         &fake_ffmpeg,
         format!(
-            "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = \"-\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'converted audio' > \"$last\"\n",
+            "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = \"-\" ]; then exit 0; fi\nfor a in \"$@\"; do\n  if [ \"$a\" = \"libvorbis\" ]; then\n    echo \"Unknown encoder 'libvorbis'\" >&2\n    exit 1\n  fi\ndone\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'converted audio' > \"$last\"\n",
             args_file.display()
         ),
     )
@@ -2854,6 +2854,77 @@ async fn test_download_audiobook_decrypts_converts_and_keeps_secrets_private() {
     );
     assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "flac"));
     assert!(!args.contains(&"-audible_key"));
+
+    // Auto mode falls back after a valid ADRM license lacks an offline URL, and
+    // OGG falls back to ffmpeg's built-in Vorbis encoder when libvorbis is absent.
+    let digest = Sha256::digest(b"A2CZJGKL2JJUMSERIAL1234567890amzn1.account.TESTCUSTB400");
+    let mut vbuf = format!(r#"{{"key":"{voucher_key}","iv":"{voucher_iv}"}}"#).into_bytes();
+    let rem = vbuf.len() % 16;
+    if rem != 0 {
+        vbuf.resize(vbuf.len() + (16 - rem), 0);
+    }
+    let vlen = vbuf.len();
+    cbc::Encryptor::<Aes128>::new_from_slices(&digest[..16], &digest[16..32])
+        .unwrap()
+        .encrypt_padded_mut::<NoPadding>(&mut vbuf, vlen)
+        .unwrap();
+    let missing_url_voucher_b64 = B64.encode(&vbuf);
+    let mock_uri = mock_server.uri();
+    Mock::given(method("POST"))
+        .and(path("/1.0/content/B400/licenserequest"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains(r#""drm_type":"Adrm""#) {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "content_license": {
+                        "asin": "B400",
+                        "status_code": "Granted",
+                        "license_response": missing_url_voucher_b64,
+                        "content_metadata": {}
+                    }
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "content_license": {
+                        "asin": "B400",
+                        "status_code": "Granted",
+                        "content_metadata": {
+                            "content_url": {"offline_url": format!("{mock_uri}/audio-B400")},
+                            "content_reference": {"content_size_in_bytes": 14}
+                        }
+                    }
+                }))
+            }
+        })
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio-B400"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"encrypted data".to_vec()))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    let dest_ogg = tmp.path().join("fallback.ogg");
+    let res = invoke(
+        "download_audiobook",
+        json!({"asin": "B400", "output_path": dest_ogg}),
+    )
+    .await
+    .unwrap();
+    let out: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(out["drm_type"], "Mpeg");
+    assert_eq!(out["format"], "ogg");
+    assert_eq!(std::fs::read(&dest_ogg).unwrap(), b"converted audio");
+    let ffmpeg_args = std::fs::read_to_string(&args_file).unwrap();
+    let args: Vec<&str> = ffmpeg_args.lines().collect();
+    assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "vorbis"));
+    assert!(args.windows(2).any(|w| w[0] == "-strict" && w[1] == "-2"));
+    assert!(args.windows(2).any(|w| w[0] == "-ac" && w[1] == "2"));
+    assert!(!args.contains(&"libvorbis"));
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-activation_bytes" && w[1] == "abcdef01")
+    );
 
     mcp.cancel().await.expect("cancel");
     server_handle.abort();

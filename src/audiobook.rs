@@ -174,6 +174,28 @@ pub fn ffmpeg_args(
     format: AudioFormat,
     bitrate: Option<&str>,
 ) -> Result<Vec<OsString>> {
+    build_ffmpeg_args(input, output, key, format, bitrate, false)
+}
+
+/// Fallback arguments using ffmpeg's built-in Vorbis encoder when libvorbis is unavailable.
+pub fn ffmpeg_args_with_native_vorbis(
+    input: &Path,
+    output: &Path,
+    key: &DecryptKey,
+    format: AudioFormat,
+    bitrate: Option<&str>,
+) -> Result<Vec<OsString>> {
+    build_ffmpeg_args(input, output, key, format, bitrate, true)
+}
+
+fn build_ffmpeg_args(
+    input: &Path,
+    output: &Path,
+    key: &DecryptKey,
+    format: AudioFormat,
+    bitrate: Option<&str>,
+    native_vorbis: bool,
+) -> Result<Vec<OsString>> {
     let bitrate = validate_bitrate(format, bitrate)?;
     let mut args: Vec<OsString> = vec![
         "-y".into(),
@@ -224,6 +246,20 @@ pub fn ffmpeg_args(
         AudioFormat::Wav => {
             args.extend(["-c:a", "pcm_s16le"].into_iter().map(OsString::from));
         }
+        AudioFormat::Ogg if native_vorbis => args.extend(
+            [
+                "-c:a",
+                "vorbis",
+                "-strict",
+                "-2",
+                "-ac",
+                "2",
+                "-b:a",
+                bitrate.as_deref().unwrap_or("128k"),
+            ]
+            .into_iter()
+            .map(OsString::from),
+        ),
         AudioFormat::Ogg => args.extend(
             [
                 "-c:a",
