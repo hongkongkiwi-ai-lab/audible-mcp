@@ -1,3 +1,4 @@
+import { version } from "../package.json";
 import type { AuthRequest } from "@cloudflare/workers-oauth-provider";
 import { Hono } from "hono";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -5,6 +6,17 @@ import type { AuthProps, Env } from "./types";
 
 const STATE_COOKIE_NAME = "__Host-audible_mcp_oauth_state";
 const STATE_TTL_SECONDS = 600;
+
+const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+
+function getCachedJwks(jwksUrl: string): ReturnType<typeof createRemoteJWKSet> {
+  let cached = jwksCache.get(jwksUrl);
+  if (!cached) {
+    cached = createRemoteJWKSet(new URL(jwksUrl));
+    jwksCache.set(jwksUrl, cached);
+  }
+  return cached;
+}
 
 interface StoredOAuthState {
   oauthReqInfo: AuthRequest;
@@ -102,6 +114,7 @@ app.get("/", (c) => {
   return c.json({
     service: "audible-mcp",
     status: "ok",
+    version,
     mcp_endpoint: `${origin}/mcp`,
     oauth_metadata: `${origin}/.well-known/oauth-authorization-server`,
     oauth_callback: `${origin}/callback`,
@@ -114,6 +127,7 @@ app.get("/", (c) => {
 app.get("/health", (c) => {
   return c.json({
     status: "ok",
+    version,
     cloudflare_access_oidc_configured: isAccessConfigured(c.env),
     audible_auth_configured: Boolean(c.env.AUDIBLE_AUTH_JSON),
   });
@@ -167,6 +181,8 @@ app.get("/authorize", async (c) => {
     headers: {
       Location: authUrl.toString(),
       "Set-Cookie": `${cookieName}=${encryptedCookie}; ${cookieFlags}`,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 });
@@ -234,10 +250,16 @@ app.get("/callback", async (c) => {
   }
 
   // Verify Cloudflare Access OIDC ID token signature & audience against JWKS
-  const jwks = createRemoteJWKSet(new URL(c.env.ACCESS_JWKS_URL));
-  const { payload } = await jwtVerify(tokenJson.id_token, jwks, {
-    audience: c.env.ACCESS_CLIENT_ID,
-  });
+  let payload: Awaited<ReturnType<typeof jwtVerify>>["payload"];
+  try {
+    const jwks = getCachedJwks(c.env.ACCESS_JWKS_URL);
+    ({ payload } = await jwtVerify(tokenJson.id_token, jwks, {
+      audience: c.env.ACCESS_CLIENT_ID,
+    }));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return c.text(`Cloudflare Access ID token verification failed: ${msg}`, 403);
+  }
 
   const sub = typeof payload.sub === "string" ? payload.sub : "";
   const email = typeof payload.email === "string" ? payload.email : sub;
@@ -267,6 +289,8 @@ app.get("/callback", async (c) => {
     headers: {
       Location: redirectTo,
       "Set-Cookie": clearCookie,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 });

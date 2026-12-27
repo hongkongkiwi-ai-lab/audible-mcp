@@ -6,7 +6,8 @@ use audible_mcp::auth::{
 };
 use audible_mcp::client::{
     AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest, find_chapter_for_position,
-    format_book, ms_to_hms, parse_hms_to_ms, validate_no_traversal,
+    format_book, is_purchasing_api_request, ms_to_hms, parse_hms_to_ms, validate_no_traversal,
+    validate_path_segment, validate_raw_api_path,
 };
 use audible_mcp::crypto::{
     AuthFileFormat, decrypt_adrm_voucher, decrypt_auth_bytes, decrypt_auth_json,
@@ -24,7 +25,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::NoPadding};
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams};
+use rmcp::model::{CallToolRequestParams, GetPromptRequestParams, ReadResourceRequestParams};
 use rsa::RsaPrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::pkcs1v15::VerifyingKey;
@@ -402,16 +403,42 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
 
     let client = ().serve(client_io).await.expect("connect MCP client");
 
-    // 1. Verify all 58 tools are exposed in eager mode (purchasing tools removed)
+    // 1. Verify all 60 tools are exposed in eager mode (purchasing tools removed)
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         tool_names.len(),
-        58,
-        "expected 58 tools, got {}: {:?}",
+        60,
+        "expected 60 tools, got {}: {:?}",
         tool_names.len(),
         tool_names
     );
+    for tool in &tools {
+        let ann = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("tool {} missing ToolAnnotations", tool.name));
+        assert!(
+            ann.read_only_hint.is_some(),
+            "tool {} missing read_only_hint",
+            tool.name
+        );
+        assert!(
+            ann.destructive_hint.is_some(),
+            "tool {} missing destructive_hint",
+            tool.name
+        );
+        assert!(
+            ann.idempotent_hint.is_some(),
+            "tool {} missing idempotent_hint",
+            tool.name
+        );
+        assert!(
+            ann.open_world_hint.is_some(),
+            "tool {} missing open_world_hint",
+            tool.name
+        );
+    }
     assert!(
         !tool_names.contains(&"add_to_library"),
         "add_to_library must not be exposed in MCP"
@@ -429,6 +456,7 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "get_book_details",
         "get_book_chapters",
         "get_book_annotations",
+        "search_annotations",
         "create_book_annotation",
         "delete_book_annotation",
         "get_podcast_episodes",
@@ -458,6 +486,7 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "search_catalog",
         "get_catalog_product",
         "get_series_books",
+        "get_series_progress",
         "get_bestsellers",
         "get_new_releases",
         "get_similar_books",
@@ -932,23 +961,27 @@ async fn test_mcp_lazy_mode_meta_tools_and_zero_startup_io() {
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(names, vec!["search_tools", "describe_tool", "call_tool"]);
 
-    // 2. search_tools finds matching Audible tools
+    // 2. search_tools finds matching Audible tools (single & multi-word tokenized search)
     let search_res = client
         .call_tool(
-            CallToolRequestParams::new("search_tools")
-                .with_arguments(json!({"query": "license"}).as_object().unwrap().clone()),
+            CallToolRequestParams::new("search_tools").with_arguments(
+                json!({"query": "series progress"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
         )
         .await
         .expect("search_tools");
     let search_json: Value =
         serde_json::from_str(search_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(search_json["total_tools"], 58);
+    assert_eq!(search_json["total_tools"], 60);
     assert!(
         search_json["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["name"] == "get_content_license")
+            .any(|t| t["name"] == "get_series_progress" && t["read_only"] == true)
     );
 
     // 3. describe_tool returns full JSON schema for a specific tool
@@ -1412,6 +1445,19 @@ async fn test_build_url_and_raw_api_request_ssrf_rejection() {
         .await;
 
     let evil_url = format!("{}/steal", evil_server.uri());
+    Mock::given(method("GET"))
+        .and(path("/1.0/redirect"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", evil_url.as_str()))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    assert!(
+        client
+            .raw_api_request("redirect", "GET", None, None)
+            .await
+            .is_err()
+    );
+
     let malicious_paths = vec![
         evil_url.as_str(),
         "http://evil.example.com/1.0/library",
@@ -1681,7 +1727,7 @@ async fn test_mcp_tools_expose_annotations() {
     });
     let client = ().serve(client_io).await.expect("connect MCP client");
     let tools = client.list_all_tools().await.expect("list_all_tools");
-    assert_eq!(tools.len(), 58);
+    assert_eq!(tools.len(), 60);
 
     // Every tool should carry ToolAnnotations
     for tool in &tools {
@@ -1704,6 +1750,518 @@ async fn test_mcp_tools_expose_annotations() {
     let del_col_ann = del_col.annotations.as_ref().unwrap();
     assert_eq!(del_col_ann.read_only_hint, Some(false));
     assert_eq!(del_col_ann.destructive_hint, Some(true));
+
+    client.cancel().await.expect("cancel");
+    server_handle.abort();
+}
+
+#[test]
+fn test_security_validations_and_helpers() {
+    // 2. Path segment validation (ASIN / collection_id)
+    assert_eq!(
+        validate_path_segment("B002V5BI6O", "asin").unwrap(),
+        "B002V5BI6O"
+    );
+    assert!(validate_path_segment("", "asin").is_err());
+    assert!(validate_path_segment("../checkout", "asin").is_err());
+    assert!(validate_path_segment("B001/../../orders", "asin").is_err());
+    assert!(validate_path_segment("B001?foo=bar", "asin").is_err());
+    assert!(validate_path_segment("B001#frag", "asin").is_err());
+    assert!(validate_path_segment("B001%2fcheckout", "asin").is_err());
+    assert!(validate_path_segment("B001%2e%2e", "asin").is_err());
+
+    // 3. Raw API path validation & purchasing blocklist hardening
+    assert_eq!(validate_raw_api_path("1.0/library").unwrap(), "1.0/library");
+    assert!(validate_raw_api_path("https://evil.example/steal").is_err());
+    assert!(validate_raw_api_path("//evil.example/steal").is_err());
+    assert!(validate_raw_api_path("1.0/library/../orders").is_err());
+    assert!(validate_raw_api_path("1.0/library/%2e%2e/orders").is_err());
+    assert!(validate_raw_api_path("1.0/library\\orders").is_err());
+    assert!(validate_raw_api_path("1.0/library#fragment").is_err());
+
+    assert!(is_purchasing_api_request("POST", "/1.0/checkout"));
+    assert!(is_purchasing_api_request("POST", "/1.0/%63heckout"));
+    assert!(is_purchasing_api_request("POST", "/1.0/library/item/"));
+    assert!(is_purchasing_api_request("PUT", "/1.0/billing/plan"));
+    assert!(!is_purchasing_api_request("GET", "/1.0/orders"));
+
+    // 4. SSRF protection on asset download URLs
+    let (_, pem) = generate_test_rsa_pem();
+    let auth = make_test_authenticator(&pem);
+    let client = AudibleClient::from_authenticator(auth, None).unwrap();
+
+    assert!(
+        client
+            .validate_asset_download_url("https://m.media-amazon.com/images/I/cover.jpg")
+            .is_ok()
+    );
+    // Reject HTTP (non-HTTPS) external URLs
+    assert!(
+        client
+            .validate_asset_download_url("http://m.media-amazon.com/images/I/cover.jpg")
+            .is_err()
+    );
+    // Reject loopback, private networks, link-local cloud metadata, and internal domains
+    for forbidden in [
+        "https://127.0.0.1/secret",
+        "https://localhost/secret",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.5/internal",
+        "https://192.168.1.1/admin",
+        "https://172.16.0.1/admin",
+        "https://100.64.0.1/cgnat",
+        "https://[::1]/secret",
+        "https://[fe80::1]/secret",
+        "https://metadata.internal/token",
+        "https://service.local/secret",
+        "https://user:pass@m.media-amazon.com/cover.jpg",
+    ] {
+        assert!(
+            client.validate_asset_download_url(forbidden).is_err(),
+            "expected SSRF rejection for {forbidden}"
+        );
+    }
+
+    // 5. Locale aliases & millisecond token expiry normalization
+    assert_eq!(Locale::from_country_code("gb").unwrap().country_code, "uk");
+    assert_eq!(
+        Locale::from_country_code("co.uk").unwrap().country_code,
+        "uk"
+    );
+    assert_eq!(
+        Locale::from_domain("https://api.audible.co.uk/1.0")
+            .unwrap()
+            .country_code,
+        "uk"
+    );
+
+    let mut ms_auth = make_test_authenticator(&pem);
+    // Future timestamp in milliseconds (year ~2099 = 4_102_444_800_000 ms)
+    ms_auth.data.expires = Some(4_102_444_800_000.0);
+    assert!(
+        !ms_auth.is_access_token_expired(),
+        "future millisecond timestamp must not be treated as expired"
+    );
+    // Past timestamp in milliseconds (year 2020 = 1_577_836_800_000 ms)
+    ms_auth.data.expires = Some(1_577_836_800_000.0);
+    assert!(
+        ms_auth.is_access_token_expired(),
+        "past millisecond timestamp must be treated as expired"
+    );
+
+    // 6. Atomic config file permissions on Unix
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let auth_p = dir.path().join("default.json");
+        std::fs::write(&auth_p, "{}").unwrap();
+        let cfg_p = save_profile_to_config(dir.path(), "default", &auth_p, "us", true).unwrap();
+        let mode = std::fs::metadata(&cfg_p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config.toml must have 0600 permissions");
+    }
+}
+
+#[tokio::test]
+async fn test_search_annotations_series_progress_retries_and_cache() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock_server = MockServer::start().await;
+    let (_, pem) = generate_test_rsa_pem();
+    let auth = make_test_authenticator(&pem);
+    let client = AudibleClient::from_authenticator(auth, None)
+        .expect("client")
+        .with_base_urls(mock_server.uri(), format!("{}/sidecar", mock_server.uri()));
+
+    // First GET /1.0/library returns transient 503 with Retry-After: 0, then succeeds!
+    let lib_calls = Arc::new(AtomicUsize::new(0));
+    let lib_calls_responder = Arc::clone(&lib_calls);
+    Mock::given(method("GET"))
+        .and(path("/1.0/library"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = lib_calls_responder.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(503).insert_header("Retry-After", "0")
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "items": [
+                        {
+                            "asin": "BK1",
+                            "title": "Dune",
+                            "authors": [{"name": "Frank Herbert"}],
+                            "is_finished": true,
+                            "percent_complete": 100.0,
+                            "purchase_date": "2026-01-01T00:00:00Z"
+                        },
+                        {
+                            "asin": "BK2",
+                            "title": "Dune Messiah",
+                            "authors": [{"name": "Frank Herbert"}],
+                            "is_finished": false,
+                            "percent_complete": 45.0,
+                            "purchase_date": "2026-02-01T00:00:00Z"
+                        }
+                    ]
+                }))
+            }
+        })
+        .mount(&mock_server)
+        .await;
+
+    // Sidecar annotations for BK1 and BK2
+    Mock::given(method("GET"))
+        .and(path("/sidecar"))
+        .and(query_param("key", "BK1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "payload": {
+                "records": [
+                    {
+                        "type": "audible.note",
+                        "startPosition": "90000",
+                        "text": "Fear is the mind-killer."
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sidecar"))
+        .and(query_param("key", "BK2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "payload": {
+                "records": [
+                    {
+                        "type": "audible.bookmark",
+                        "startPosition": "180000"
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Series metadata + child products (BK1 finished, BK2 in_progress, BK3 missing!)
+    Mock::given(method("GET"))
+        .and(path("/1.0/catalog/products/SER_DUNE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "product": {
+                "asin": "SER_DUNE",
+                "title": "Dune Chronicles",
+                "relationships": [
+                    {"relationship_type": "series", "relationship_to_product": "child", "asin": "BK1", "sequence": "1"},
+                    {"relationship_type": "series", "relationship_to_product": "child", "asin": "BK2", "sequence": "2"},
+                    {"relationship_type": "series", "relationship_to_product": "child", "asin": "BK3", "sequence": "3"}
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/catalog/products"))
+        .and(query_param("asins", "BK1,BK2,BK3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "products": [
+                {"asin": "BK1", "title": "Dune"},
+                {"asin": "BK2", "title": "Dune Messiah"},
+                {"asin": "BK3", "title": "Children of Dune"}
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/annotations/lastpositions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "asin_last_position_heard_annots": [
+                {
+                    "asin": "BK2",
+                    "last_position_heard": {
+                        "position_ms": 540_000,
+                        "last_updated": "2026-12-27T10:00:00Z",
+                        "status": "Sync"
+                    }
+                }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 1. search_annotations retries after the initial 503, caches the library, and matches notes
+    let notes = client
+        .search_annotations(Some("mind-killer"), None, "started", Some("note"), 20)
+        .await
+        .expect("search_annotations");
+    assert_eq!(notes["total_matches"], 1);
+    assert_eq!(notes["matches"][0]["asin"], "BK1");
+    assert_eq!(notes["matches"][0]["book_title"], "Dune");
+    assert_eq!(notes["matches"][0]["text"], "Fear is the mind-killer.");
+    // 1 initial 503 + 1 retry = 2 calls
+    assert_eq!(lib_calls.load(Ordering::SeqCst), 2);
+
+    // 2. get_series_progress reuses the warm 30s library cache (no extra /1.0/library request!)
+    let progress = client
+        .get_series_progress("SER_DUNE", 50)
+        .await
+        .expect("get_series_progress");
+    assert_eq!(
+        lib_calls.load(Ordering::SeqCst),
+        2,
+        "expected library cache hit"
+    );
+    assert_eq!(progress["series_title"], "Dune Chronicles");
+    assert_eq!(progress["total_in_series"], 3);
+    assert_eq!(progress["owned_count"], 2);
+    assert_eq!(progress["finished_count"], 1);
+    assert_eq!(progress["in_progress_count"], 1);
+    assert_eq!(progress["missing_count"], 1);
+    assert_eq!(progress["next_up"]["asin"], "BK2");
+    assert_eq!(progress["next_up"]["progress_status"], "in_progress");
+    assert_eq!(
+        progress["books"][1]["last_position"]["position_ms"],
+        540_000
+    );
+    assert_eq!(progress["books"][2]["progress_status"], "not_owned");
+
+    // 3. Library mutations invalidate the library cache
+    Mock::given(method("POST"))
+        .and(path("/1.0/stats/status/finished"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ok": true})))
+        .mount(&mock_server)
+        .await;
+    client.mark_book_finished("BK2", true).await.unwrap();
+    let _ = client.get_library(&LibraryQuery::default()).await.unwrap();
+    assert_eq!(
+        lib_calls.load(Ordering::SeqCst),
+        3,
+        "expected cache invalidation after mark_book_finished"
+    );
+    let by_title = LibraryQuery {
+        sort_by: "Title".into(),
+        ..Default::default()
+    };
+    client.get_library(&by_title).await.unwrap();
+    client.get_library(&by_title).await.unwrap();
+    client.get_library(&LibraryQuery::default()).await.unwrap();
+    assert_eq!(
+        lib_calls.load(Ordering::SeqCst),
+        5,
+        "only the latest sort order is cached"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_resource_templates_prompts_and_invalid_params_errors() {
+    let mock_server = MockServer::start().await;
+    let (_, pem) = generate_test_rsa_pem();
+    let auth = make_test_authenticator(&pem);
+    let fixed_client = AudibleClient::from_authenticator(auth, None)
+        .expect("client")
+        .with_base_urls(mock_server.uri(), format!("{}/sidecar", mock_server.uri()));
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/library/B001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "item": {
+                "asin": "B001",
+                "title": "Project Hail Mary",
+                "authors": [{"name": "Andy Weir"}]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/content/B001/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content_metadata": {
+                "content_reference": {"acr": "ACR_PHM"},
+                "chapter_info": {
+                    "runtime_length_ms": 600_000,
+                    "chapters": [
+                        {"title": "Chapter 1", "start_offset_ms": 0, "length_ms": 300_000},
+                        {"title": "Chapter 2", "start_offset_ms": 300_000, "length_ms": 300_000}
+                    ]
+                }
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/sidecar"))
+        .and(query_param("key", "B001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "payload": {
+                "records": [
+                    {
+                        "type": "audible.note",
+                        "startPosition": "310000",
+                        "text": "Amaze! Amaze! Amaze!"
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/library"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {"asin": "B001", "title": "Project Hail Mary", "is_finished": true, "percent_complete": 100.0}
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/catalog/products/SER1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "product": {
+                "asin": "SER1",
+                "title": "Weir Sci-Fi",
+                "relationships": [
+                    {"relationship_type": "series", "relationship_to_product": "child", "asin": "B001", "sequence": "1"}
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/catalog/products"))
+        .and(query_param("asins", "B001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "products": [{"asin": "B001", "title": "Project Hail Mary"}]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/annotations/lastpositions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "asin_last_position_heard_annots": []
+        })))
+        .mount(&mock_server)
+        .await;
+
+    let server = AudibleMcpServer::with_client(fixed_client);
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+
+    let client = ().serve(client_io).await.expect("connect MCP client");
+
+    // 1. Verify MCP Resource Templates
+    let templates = client
+        .list_all_resource_templates()
+        .await
+        .expect("list_all_resource_templates");
+    let uris: Vec<&str> = templates.iter().map(|t| t.uri_template.as_str()).collect();
+    assert_eq!(
+        uris,
+        vec![
+            "audible://book/{asin}",
+            "audible://book/{asin}/chapters",
+            "audible://book/{asin}/annotations",
+            "audible://book/{asin}/notes.md",
+            "audible://series/{asin}/progress",
+        ]
+    );
+
+    // Read dynamic templated resources
+    let notes_res = client
+        .read_resource(ReadResourceRequestParams::new(
+            "audible://book/B001/notes.md",
+        ))
+        .await
+        .expect("read notes.md resource");
+    let notes_md = match &notes_res.contents[0] {
+        rmcp::model::ResourceContents::TextResourceContents { text, .. } => text.clone(),
+        other => panic!("expected markdown text, got {other:?}"),
+    };
+    assert!(notes_md.contains("# Project Hail Mary"));
+    assert!(notes_md.contains("Chapter 2"));
+    assert!(notes_md.contains("Amaze! Amaze! Amaze!"));
+
+    let chapters_res = client
+        .read_resource(ReadResourceRequestParams::new(
+            "audible://book/B001/chapters",
+        ))
+        .await
+        .expect("read chapters resource");
+    let chapters_txt = match &chapters_res.contents[0] {
+        rmcp::model::ResourceContents::TextResourceContents { text, .. } => text,
+        other => panic!("expected chapters json, got {other:?}"),
+    };
+    let chapters_json: Value = serde_json::from_str(chapters_txt).unwrap();
+    assert_eq!(chapters_json["chapter_count"], 2);
+
+    let series_res = client
+        .read_resource(ReadResourceRequestParams::new(
+            "audible://series/SER1/progress",
+        ))
+        .await
+        .expect("read series progress resource");
+    let series_txt = match &series_res.contents[0] {
+        rmcp::model::ResourceContents::TextResourceContents { text, .. } => text,
+        other => panic!("expected series json, got {other:?}"),
+    };
+    let series_json: Value = serde_json::from_str(series_txt).unwrap();
+    assert_eq!(series_json["finished_count"], 1);
+    assert_eq!(series_json["series_completion_percent"], 100.0);
+
+    // 2. Verify MCP Prompts
+    let prompts = client.list_all_prompts().await.expect("list_all_prompts");
+    let prompt_names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        prompt_names,
+        vec![
+            "continue_listening",
+            "study_notes",
+            "series_roadmap",
+            "next_listen",
+        ]
+    );
+
+    let study_prompt = client
+        .get_prompt(
+            GetPromptRequestParams::new("study_notes").with_arguments(
+                json!({"asin": "B001", "focus": "Astrophage"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .expect("get study_notes prompt");
+    assert_eq!(study_prompt.messages.len(), 1);
+
+    // Missing required argument ('asin') returns INVALID_PARAMS
+    assert!(
+        client
+            .get_prompt(GetPromptRequestParams::new("study_notes"))
+            .await
+            .is_err()
+    );
+
+    // 3. Invalid tool parameter (e.g. traversal ASIN) maps to MCP INVALID_PARAMS (-32602)
+    let bad_call = client
+        .call_tool(
+            CallToolRequestParams::new("get_book_details")
+                .with_arguments(json!({"asin": "../checkout"}).as_object().unwrap().clone()),
+        )
+        .await;
+    let err = bad_call.expect_err("traversal ASIN must fail");
+    assert!(
+        format!("{err:?}").contains("-32602") || format!("{err}").contains("path separators"),
+        "expected INVALID_PARAMS (-32602), got: {err:?}"
+    );
 
     client.cancel().await.expect("cancel");
     server_handle.abort();

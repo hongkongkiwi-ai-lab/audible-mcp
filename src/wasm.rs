@@ -5,6 +5,7 @@
 //! `AudibleMcpServer` in-process without needing a container or native binary.
 
 use std::{
+    cell::RefCell,
     convert::Infallible,
     future::Future,
     pin::Pin,
@@ -19,6 +20,7 @@ use rmcp::{
     service::{RxJsonRpcMessage, TxJsonRpcMessage, serve_directly},
     transport::Transport,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use wasm_bindgen::prelude::*;
 
@@ -132,28 +134,66 @@ fn build_server(
     Ok(AudibleMcpServer::with_client(client).with_lazy(lazy))
 }
 
-/// Handle a single MCP JSON-RPC 2.0 request body and return the serialized JSON-RPC
-/// response string (or `None` for JSON-RPC notifications, which map to HTTP 202).
-#[wasm_bindgen]
-pub async fn handle_mcp_request(
-    body: String,
+thread_local! {
+    static CACHED_SERVER: RefCell<Option<([u8; 32], AudibleMcpServer)>> = const { RefCell::new(None) };
+}
+
+fn server_cache_key(
+    auth_json: Option<&str>,
+    auth_password: Option<&str>,
+    locale: Option<&str>,
+    lazy: bool,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update([u8::from(lazy)]);
+    for part in [auth_json, auth_password, locale] {
+        match part {
+            Some(s) => {
+                hasher.update([1]);
+                hasher.update((s.len() as u64).to_le_bytes());
+                hasher.update(s.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn get_or_build_server(
     auth_json: Option<String>,
     auth_password: Option<String>,
     locale: Option<String>,
     lazy: bool,
-) -> Result<Option<String>, JsValue> {
-    install_panic_hook();
+) -> Result<AudibleMcpServer, String> {
+    let key = server_cache_key(
+        auth_json.as_deref(),
+        auth_password.as_deref(),
+        locale.as_deref(),
+        lazy,
+    );
+    if let Some(cached) = CACHED_SERVER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, srv)| srv.clone())
+    }) {
+        return Ok(cached);
+    }
 
-    let incoming: RxJsonRpcMessage<RoleServer> = serde_json::from_str(&body)
-        .map_err(|e| JsValue::from_str(&format!("Invalid JSON-RPC message: {e}")))?;
+    let built = build_server(auth_json, auth_password, locale, lazy)?;
+    CACHED_SERVER.with(|slot| {
+        *slot.borrow_mut() = Some((key, built.clone()));
+    });
+    Ok(built)
+}
 
-    // JSON-RPC notifications (e.g. `notifications/initialized`) expect no response body.
+async fn dispatch_single_message(
+    server: AudibleMcpServer,
+    incoming: RxJsonRpcMessage<RoleServer>,
+) -> Result<Option<TxJsonRpcMessage<RoleServer>>, JsValue> {
     if matches!(incoming, JsonRpcMessage::Notification(_)) {
         return Ok(None);
     }
-
-    let server =
-        build_server(auth_json, auth_password, locale, lazy).map_err(|e| JsValue::from_str(&e))?;
 
     let (tx, rx) = oneshot::channel();
     let transport = OneShotTransport {
@@ -179,6 +219,61 @@ pub async fn handle_mcp_request(
     }
     .await
     .map_err(|_| JsValue::from_str("MCP server dropped without sending a response"))?;
+
+    Ok(Some(response))
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request (or batch array) and return the serialized
+/// JSON-RPC response string (or `None` for JSON-RPC notifications, which map to HTTP 202).
+#[wasm_bindgen]
+pub async fn handle_mcp_request(
+    body: String,
+    auth_json: Option<String>,
+    auth_password: Option<String>,
+    locale: Option<String>,
+    lazy: bool,
+) -> Result<Option<String>, JsValue> {
+    install_panic_hook();
+
+    let trimmed = body.trim_start();
+    if trimmed.starts_with('[') {
+        let batch: Vec<RxJsonRpcMessage<RoleServer>> = serde_json::from_str(trimmed)
+            .map_err(|e| JsValue::from_str(&format!("Invalid JSON-RPC batch: {e}")))?;
+        if batch.is_empty() {
+            return Err(JsValue::from_str(
+                "Invalid JSON-RPC batch: batch array must not be empty",
+            ));
+        }
+        let server = get_or_build_server(auth_json, auth_password, locale, lazy)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let mut responses = Vec::with_capacity(batch.len());
+        for msg in batch {
+            if let Some(resp) = dispatch_single_message(server.clone(), msg).await? {
+                responses.push(resp);
+            }
+        }
+        if responses.is_empty() {
+            return Ok(None);
+        }
+        let serialized = serde_json::to_string(&responses).map_err(|e| {
+            JsValue::from_str(&format!("Failed to serialize JSON-RPC batch response: {e}"))
+        })?;
+        return Ok(Some(serialized));
+    }
+
+    let incoming: RxJsonRpcMessage<RoleServer> = serde_json::from_str(trimmed)
+        .map_err(|e| JsValue::from_str(&format!("Invalid JSON-RPC message: {e}")))?;
+
+    if matches!(incoming, JsonRpcMessage::Notification(_)) {
+        return Ok(None);
+    }
+
+    let server = get_or_build_server(auth_json, auth_password, locale, lazy)
+        .map_err(|e| JsValue::from_str(&e))?;
+
+    let Some(response) = dispatch_single_message(server, incoming).await? else {
+        return Ok(None);
+    };
 
     let serialized = serde_json::to_string(&response)
         .map_err(|e| JsValue::from_str(&format!("Failed to serialize JSON-RPC response: {e}")))?;
