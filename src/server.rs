@@ -1748,7 +1748,7 @@ impl AudibleMcpServer {
     // --- Catalog & Discovery ---
 
     #[tool(
-        description = "Search the Audible store catalog by keywords, title, author, narrator, or category.",
+        description = "Search the Audible store catalog by keywords, title, author, narrator, or category. Request fields such as title, asin and sample_url for available audio previews.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,

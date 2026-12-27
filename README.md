@@ -222,7 +222,7 @@ return Promise.all(profiles.map(async ({ name }) => {
 }));
 ```
 
-For individual titles use `page.items.map(({ asin, title }) => ({ asin, title }))`. Use `offset` and `limit` for subsequent library reads. Catalog searches support `fields`, `limit` and `cursor`. Results only cover the upstream pages requested.
+For individual titles use `page.items.map(({ asin, title }) => ({ asin, title }))`. Use `offset` and `limit` for subsequent library reads. Catalog searches support `fields`, `limit` and `cursor`. For example, pass `{"keywords":"space adventure","fields":["asin","title","sample_url"],"limit":5}` to `search_catalog` to include HTTPS audio preview links when Audible makes them available. Compact results omit preview links. Results only cover the upstream pages requested.
 
 - A fresh Dynamic Worker has no outbound network or credentials. The host grants selected read operations only. Use up to 12 reads per JSON-RPC request, including batches. Each execution allows 100 ms CPU and a 20 second response deadline. Limit code to 16,384 characters and returned JSON to 512 KiB.
 - `maxTokens` defaults to 4,096 (256–8,192). The Worker uses UTF-8 bytes as a conservative upper bound for byte-level tokenizers on the JSON payload. Client wrapping costs extra. Oversized arrays return a page, `ref` and `cursor`. Send those two values to `execute` without code for the next page.

@@ -412,6 +412,14 @@ pub fn format_book(
     );
     insert_if_some(&mut out, "content_type", item.get("content_type").cloned());
     insert_if_some(&mut out, "cover_url", cover_url.map(Value::from));
+    if item.get("is_preview_enabled") != Some(&Value::Bool(false))
+        && let Some(url) = item.get("sample_url").and_then(Value::as_str)
+        && let Ok(parsed) = Url::parse(url)
+        && parsed.scheme() == "https"
+        && parsed.has_host()
+    {
+        out.insert("sample_url".into(), Value::from(url));
+    }
 
     if include_description {
         insert_if_some(

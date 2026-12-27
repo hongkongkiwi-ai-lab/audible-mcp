@@ -205,6 +205,26 @@ fn test_oauth_pkce_session_and_code_extraction() {
 }
 
 #[test]
+fn test_book_preview_links() {
+    let url = "https://samples.audible.com/example.mp3";
+    let book = |raw| format_book(&raw, false, None);
+    assert_eq!(
+        book(json!({"sample_url": url, "is_preview_enabled": true}))["sample_url"],
+        url
+    );
+    assert_eq!(book(json!({"sample_url": url}))["sample_url"], url);
+    for raw in [
+        json!({}),
+        json!({"sample_url": null}),
+        json!({"sample_url": "https://"}),
+        json!({"sample_url": "http://example.com/sample.mp3"}),
+        json!({"sample_url": url, "is_preview_enabled": false}),
+    ] {
+        assert!(book(raw).get("sample_url").is_none());
+    }
+}
+
+#[test]
 fn test_format_book_and_ms_to_hms() {
     assert_eq!(ms_to_hms(Some(3_661_000)), Some("1:01:01".into()));
     assert_eq!(ms_to_hms(Some(125_000)), Some("02:05".into()));
@@ -304,7 +324,7 @@ async fn test_audible_client_http_endpoints_with_wiremock() {
         .and(query_param("keywords", "sanderson"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "total_results": 1,
-            "products": [{"asin": "B999", "title": "The Way of Kings", "authors": [{"name": "Brandon Sanderson"}]}]
+            "products": [{"asin": "B999", "sample_url": "https://samples.audible.com/book.mp3", "title": "The Way of Kings", "authors": [{"name": "Brandon Sanderson"}]}]
         })))
         .mount(&mock_server)
         .await;
@@ -370,6 +390,10 @@ async fn test_audible_client_http_endpoints_with_wiremock() {
         .await
         .expect("search_catalog");
     assert_eq!(cat["items"][0]["asin"], "B999");
+    assert_eq!(
+        cat["items"][0]["sample_url"],
+        "https://samples.audible.com/book.mp3"
+    );
 
     // 5. Bookmarks/annotations via Sidecar
     let ann = client
