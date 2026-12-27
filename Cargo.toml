@@ -16,27 +16,26 @@ audio-player = ["dep:rodio"]
 [lib]
 name = "audible_mcp"
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "audible-mcp"
 path = "src/main.rs"
 
 [dependencies]
-# MCP SDK
-rmcp = { version = "3.17", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+# MCP SDK (server + macros work on both native and wasm32)
+rmcp = { version = "3.17", default-features = false, features = ["server", "macros"] }
 schemars = "1"
 
-# Async runtime & HTTP
-tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-axum = "0.8"
+# Async & HTTP (cross-platform base)
+tokio = { version = "1", features = ["sync", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 url = "2"
 
 # Serialization & config
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
-dirs = "6"
 
 # Pure-Rust Cryptography (ADP RSA-SHA256 signing + audible-cli AES-256-CBC auth encryption)
 rsa = { version = "0.9", features = ["sha2"] }
@@ -51,16 +50,32 @@ base64 = "0.22"
 hex = "0.4"
 rand = "0.8"
 
-# CLI, logging, time, errors
-clap = { version = "4", features = ["derive", "env"] }
+# Time, errors, logging
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rmcp = { version = "3.17", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+axum = "0.8"
+dirs = "6"
+clap = { version = "4", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Pure-Rust local DRM-free audio playback (MP3, M4A/M4B, FLAC, WAV, OGG)
 rodio = { version = "0.23", optional = true, default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rmcp = { version = "3.17", features = ["local"] }
+tokio = { version = "1", features = ["rt", "sync", "macros"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["js"] }
+chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -398,15 +398,19 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
 
     let client = ().serve(client_io).await.expect("connect MCP client");
 
-    // 1. Verify all 59 tools are exposed in eager mode
+    // 1. Verify all 58 tools are exposed in eager mode (purchasing tools removed)
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         tool_names.len(),
-        59,
-        "expected 59 tools, got {}: {:?}",
+        58,
+        "expected 58 tools, got {}: {:?}",
         tool_names.len(),
         tool_names
+    );
+    assert!(
+        !tool_names.contains(&"add_to_library"),
+        "add_to_library must not be exposed in MCP"
     );
     for expected in [
         "list_profiles",
@@ -417,7 +421,6 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "get_user_profile",
         "refresh_auth_tokens",
         "get_library",
-        "add_to_library",
         "remove_from_library",
         "get_book_details",
         "get_book_chapters",
@@ -819,9 +822,24 @@ async fn test_extended_audible_api_endpoints_with_wiremock() {
         .mount(&mock_server)
         .await;
 
-    // Execute assertions
+    // Execute assertions: purchasing/non-AYCL add_to_library is disabled by default
+    assert!(
+        client.add_to_library("B001", false).await.is_err(),
+        "non-AYCL add_to_library must fail when purchasing is disabled by default"
+    );
+    assert!(
+        client
+            .raw_api_request("orders/checkout", "POST", None, None)
+            .await
+            .is_err(),
+        "purchasing POST raw_api_request must fail when purchasing is disabled by default"
+    );
+    let purchasing_client = client.clone().with_purchasing_enabled(true);
     assert_eq!(
-        client.add_to_library("B001", false).await.unwrap()["added"],
+        purchasing_client
+            .add_to_library("B001", false)
+            .await
+            .unwrap()["added"],
         true
     );
     assert_eq!(
@@ -920,7 +938,7 @@ async fn test_mcp_lazy_mode_meta_tools_and_zero_startup_io() {
         .expect("search_tools");
     let search_json: Value =
         serde_json::from_str(search_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(search_json["total_tools"], 59);
+    assert_eq!(search_json["total_tools"], 58);
     assert!(
         search_json["tools"]
             .as_array()

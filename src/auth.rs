@@ -76,6 +76,42 @@ impl Authenticator {
         })
     }
 
+    /// Load an Audible auth payload from raw bytes (plaintext JSON, JSON-encrypted, or bytes-encrypted).
+    pub fn from_bytes(
+        raw: &[u8],
+        password: Option<&str>,
+        locale_override: Option<&str>,
+    ) -> Result<Self> {
+        let format = detect_auth_file_format(raw)?;
+
+        let data: AuthData = match format {
+            AuthFileFormat::Plaintext => serde_json::from_slice(raw)?,
+            AuthFileFormat::JsonEncrypted => {
+                let pwd = password.ok_or_else(|| {
+                    AudibleError::Auth(
+                        "Auth payload is JSON-encrypted. Set AUDIBLE_AUTH_PASSWORD, pass --password, or decrypt via `audible-mcp decrypt`.".into(),
+                    )
+                })?;
+                let envelope: EncryptedAuthEnvelope = serde_json::from_slice(raw)?;
+                let decrypted = decrypt_auth_json(&envelope, pwd)?;
+                serde_json::from_str(&decrypted)?
+            }
+            AuthFileFormat::BytesEncrypted => {
+                let pwd = password.ok_or_else(|| {
+                    AudibleError::Auth(
+                        "Auth payload is bytes-encrypted. Set AUDIBLE_AUTH_PASSWORD, pass --password, or decrypt via `audible-mcp decrypt`.".into(),
+                    )
+                })?;
+                let decrypted = decrypt_auth_bytes(raw, pwd)?;
+                serde_json::from_str(&decrypted)?
+            }
+        };
+
+        let mut auth = Self::from_auth_data(data, locale_override)?;
+        auth.file_format = format;
+        Ok(auth)
+    }
+
     /// Load an Audible auth file in any supported format:
     /// - plaintext JSON
     /// - `audible-cli` JSON-encrypted envelope (`ciphertext`/`salt`/`iv`)
@@ -86,36 +122,8 @@ impl Authenticator {
         locale_override: Option<&str>,
     ) -> Result<Self> {
         let raw = std::fs::read(path)?;
-        let format = detect_auth_file_format(&raw)?;
-
-        let data: AuthData = match format {
-            AuthFileFormat::Plaintext => serde_json::from_slice(&raw)?,
-            AuthFileFormat::JsonEncrypted => {
-                let pwd = password.ok_or_else(|| {
-                    AudibleError::Auth(format!(
-                        "Auth file '{}' is JSON-encrypted. Set AUDIBLE_AUTH_PASSWORD, pass --password, or decrypt via `audible-mcp decrypt`.",
-                        path.display()
-                    ))
-                })?;
-                let envelope: EncryptedAuthEnvelope = serde_json::from_slice(&raw)?;
-                let decrypted = decrypt_auth_json(&envelope, pwd)?;
-                serde_json::from_str(&decrypted)?
-            }
-            AuthFileFormat::BytesEncrypted => {
-                let pwd = password.ok_or_else(|| {
-                    AudibleError::Auth(format!(
-                        "Auth file '{}' is bytes-encrypted. Set AUDIBLE_AUTH_PASSWORD, pass --password, or decrypt via `audible-mcp decrypt`.",
-                        path.display()
-                    ))
-                })?;
-                let decrypted = decrypt_auth_bytes(&raw, pwd)?;
-                serde_json::from_str(&decrypted)?
-            }
-        };
-
-        let mut auth = Self::from_auth_data(data, locale_override)?;
+        let mut auth = Self::from_bytes(&raw, password, locale_override)?;
         auth.source_path = Some(path.to_path_buf());
-        auth.file_format = format;
         Ok(auth)
     }
 
@@ -305,6 +313,7 @@ pub struct ResolvedAuthConfig {
 }
 
 /// Return the default Audible config directory (`AUDIBLE_CONFIG_DIR`, `~/.audible`, or OS config dir).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn default_config_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("AUDIBLE_CONFIG_DIR")
         && !env_dir.trim().is_empty()
@@ -332,12 +341,23 @@ pub fn default_config_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".audible"))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn default_config_dir() -> PathBuf {
+    PathBuf::from(".audible")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/")
         && let Some(home) = dirs::home_dir()
     {
         return home.join(rest);
     }
+    PathBuf::from(path)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
@@ -520,16 +540,43 @@ pub fn resolve_auth_config(profile: Option<&str>) -> Result<ResolvedAuthConfig> 
     ))
 }
 
-/// Load a ready-to-use [`Authenticator`] from environment or config profile.
+/// Load a ready-to-use [`Authenticator`] from environment (`AUDIBLE_AUTH_JSON`, `AUDIBLE_AUTH_FILE`) or config profile.
 pub fn load_authenticator(
     profile: Option<&str>,
     password: Option<&str>,
 ) -> Result<(Authenticator, ResolvedAuthConfig)> {
-    let resolved = resolve_auth_config(profile)?;
     let env_pwd = std::env::var("AUDIBLE_AUTH_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
     let pwd = password.or(env_pwd.as_deref());
+
+    if profile.is_none()
+        && let Ok(raw_json) = std::env::var("AUDIBLE_AUTH_JSON")
+    {
+        let trimmed = raw_json.trim();
+        if !trimmed.is_empty() {
+            let env_locale = std::env::var("AUDIBLE_LOCALE")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let decoded_bytes = if trimmed.starts_with('{') {
+                trimmed.as_bytes().to_vec()
+            } else {
+                base64::engine::general_purpose::STANDARD
+                    .decode(trimmed)
+                    .unwrap_or_else(|_| trimmed.as_bytes().to_vec())
+            };
+            let auth = Authenticator::from_bytes(&decoded_bytes, pwd, env_locale.as_deref())?;
+            let resolved = ResolvedAuthConfig {
+                source: "env:AUDIBLE_AUTH_JSON".into(),
+                auth_file: PathBuf::from("<env:AUDIBLE_AUTH_JSON>"),
+                profile: None,
+                locale: env_locale.or_else(|| auth.data.locale_code.clone()),
+            };
+            return Ok((auth, resolved));
+        }
+    }
+
+    let resolved = resolve_auth_config(profile)?;
     let auth = Authenticator::from_file(&resolved.auth_file, pwd, resolved.locale.as_deref())?;
     Ok((auth, resolved))
 }
