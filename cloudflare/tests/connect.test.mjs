@@ -79,3 +79,32 @@ test("Google starts with the app callback and does not use the old provider", as
   assert.ok(!url.searchParams.has("client_secret"));
   assert.equal((await accessHandler.request("https://example.org/connect", {}, { ...env, GOOGLE_CLIENT_SECRET: "" })).status, 503);
 });
+
+test("Google callback exchanges the code without following redirects and verifies the identity", async (t) => {
+  const { SignJWT, exportJWK } = await import("jose");
+  const env = { AUTH_PROVIDER: "google", COOKIE_ENCRYPTION_KEY: "test",
+    GOOGLE_CLIENT_ID: "fixture", GOOGLE_CLIENT_SECRET: "test-secret", GOOGLE_ALLOWED_EMAIL: "owner@example.org",
+    OAUTH_KV: { get: async () => null } };
+  const start = await accessHandler.request("https://example.org/connect", {}, env);
+  const cookie = start.headers.get("set-cookie").split(";")[0];
+  const state = new URL(start.headers.get("location")).searchParams.get("state");
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const key = { ...await exportJWK(publicKey), kid: "fixture", alg: "RS256" };
+  let email = "owner@example.org";
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (String(url) === "https://www.googleapis.com/oauth2/v3/certs") return Response.json({keys:[key]});
+    assert.equal(String(url), "https://oauth2.googleapis.com/token");
+    assert.equal(options.redirect, "manual");
+    assert.equal(new URLSearchParams(options.body).get("code"), "test-code");
+    const id_token = await new SignJWT({ email, email_verified: true, nonce: state })
+      .setProtectedHeader({ alg:"RS256", kid:"fixture" }).setIssuer("https://accounts.google.com")
+      .setSubject("test-user").setAudience("fixture").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+    return Response.json({ id_token });
+  });
+  const callback = () => accessHandler.request("https://example.org/callback?code=test-code&state="+state, {headers:{cookie}}, env);
+  const response = await callback();
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /Connect Audible/);
+  email = "another@example.org";
+  assert.equal((await callback()).status, 403);
+});
