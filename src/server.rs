@@ -112,8 +112,8 @@ fn compact_catalog_pages() {
 }
 
 fn json_result(val: Value) -> Result<CallToolResult, McpError> {
-    let text = serde_json::to_string_pretty(&val)
-        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+    let text =
+        serde_json::to_string(&val).map_err(|e| McpError::internal_error(e.to_string(), None))?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
 }
 

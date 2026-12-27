@@ -10,6 +10,8 @@ export interface AuthProps extends Record<string, unknown> {
 }
 
 export interface Env {
+  LOADER: WorkerLoader;
+  AUDIBLE_MCP_MODE?: "standard" | "lazy" | "code";
   PROFILES: DurableObjectNamespace<ProfileStore>;
   OAUTH_KV: KVNamespace;
   OAUTH_PROVIDER: OAuthHelpers;

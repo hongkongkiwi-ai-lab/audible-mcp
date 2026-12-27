@@ -37,7 +37,7 @@ jobs:
         run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Verify Cloudflare Workers WASM build (wasm32-unknown-unknown)
         run: cargo clippy --locked --target wasm32-unknown-unknown --lib --no-default-features -- -D warnings
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Build and test the Cloudflare Worker

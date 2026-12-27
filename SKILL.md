@@ -108,6 +108,8 @@ Deploy the WASM Worker from `cloudflare/` protected by Cloudflare Access OAuth (
 
 ### MCP Tools, Resources & Prompts
 
+Hosted Cloudflare clients see `search` and `execute` by default. Search for a read signature, then pass an async JS body such as `return (await audible.list_profiles()).profiles` in `code`. Filter and project inside the sandbox. Reuse an encrypted five-minute `ref` with `previous` or page with `ref` and `cursor`. Use at most 12 reads per request. For edits reconnect with `?mode=lazy` or `?mode=standard`.
+
 60 tools (all annotated with MCP `ToolAnnotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across:
 - **Whispersync**: `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions`
 - **Local Audio Player**: `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status`

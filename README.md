@@ -208,6 +208,28 @@ container run --rm -p 8000:8000 \
   audible-mcp
 ```
 
+### Hosted Code Mode
+
+The Cloudflare Worker defaults to two tools. Call `search` with a keyword such as `library` to get up to five ranked signatures. Pass the returned `cursor` with the same query for more. Call `execute` with an async JavaScript function body as `code`. Return JSON and select only the fields needed. For example, count in-progress books across linked profiles in one call.
+
+```js
+const { profiles } = await audible.list_profiles();
+return Promise.all(profiles.map(async ({ name }) => {
+  const page = await audible.get_library({
+    profile: name, status: "in_progress", limit: 1
+  });
+  return { profile: name, count: page.total_matching };
+}));
+```
+
+For individual titles use `page.items.map(({ asin, title }) => ({ asin, title }))`. Use `offset` and `limit` for subsequent library reads. Catalog searches support `fields`, `limit` and `cursor`. Results only cover the upstream pages requested.
+
+- A fresh Dynamic Worker has no outbound network or credentials. The host grants selected read operations only. Use up to 12 reads per JSON-RPC request, including batches. Each execution allows 100 ms CPU and a 20 second response deadline. Limit code to 16,384 characters and returned JSON to 512 KiB.
+- `maxTokens` defaults to 4,096 (256–8,192). The Worker uses UTF-8 bytes as a conservative upper bound for byte-level tokenizers on the JSON payload. Client wrapping costs extra. Oversized arrays return a page, `ref` and `cursor`. Send those two values to `execute` without code for the next page.
+- Set `save: true` to keep even small results. Oversized results are saved automatically. References use encrypted KV storage for five minutes, scoped to the signed-in identity and authorized profiles. Pass `ref` with new code like `return previous.length` to reuse the original result. A single oversized object requires selecting fields from `previous`.
+- For clients without JavaScript support or for account edits, use `/mcp?mode=lazy` (three discovery tools) or `/mcp?mode=standard` (full schemas). Reconnect to refresh cached discovery. The query overrides the Worker default `AUDIBLE_MCP_MODE` (code, lazy or standard), which takes precedence over the legacy `AUDIBLE_MCP_LAZY` flag. Local Rust transports keep their existing modes. Spending stays disabled.
+- Self-hosted Code Mode needs the Worker Loader binding in the supplied Wrangler configuration. CI measures serialized discovery with o200k_base and runs a real local Dynamic Worker with simulated Audible data.
+
 ### Environment Variables
 
 - `AUDIBLE_PROFILE`: Pick a specific profile from `~/.audible/config.toml` (defaults to `primary_profile`)
