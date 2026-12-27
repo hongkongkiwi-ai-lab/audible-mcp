@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::list_profiles_info;
-use crate::client::{AudibleClient, CatalogQuery, LibraryQuery};
+use crate::client::{AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest};
 use crate::error::AudibleError;
 
 fn to_mcp_err(e: AudibleError) -> McpError {
@@ -120,6 +120,52 @@ pub struct UpdateLastPositionParams {
     pub asin: String,
     /// Playback position in milliseconds.
     pub position_ms: i64,
+    /// Optional Audible Content Reference (ACR). Automatically resolved from content metadata if omitted.
+    pub acr: Option<String>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SyncWhispersyncPositionParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// Playback position in milliseconds (mutually optional with position_seconds, position_hms, chapter_index).
+    pub position_ms: Option<i64>,
+    /// Playback position in seconds (float supported).
+    pub position_seconds: Option<f64>,
+    /// Human-readable playback position (e.g. '1:23:45' or '45:12').
+    pub position_hms: Option<String>,
+    /// 0-indexed chapter number to sync to (optionally combined with offset_in_chapter_ms or offset_in_chapter_hms).
+    pub chapter_index: Option<usize>,
+    /// Offset within chapter_index in milliseconds.
+    pub offset_in_chapter_ms: Option<i64>,
+    /// Offset within chapter_index as 'MM:SS' or 'H:MM:SS'.
+    pub offset_in_chapter_hms: Option<String>,
+    /// Optional Audible Content Reference (ACR). Auto-resolved from metadata if omitted.
+    pub acr: Option<String>,
+    /// Sync strategy: 'push' (default, overwrite cloud with given position), 'furthest' (only push if ahead of cloud, otherwise recommend pull), or 'pull' (read cloud position).
+    pub strategy: Option<String>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct GetAllWhispersyncPositionsParams {
+    /// Filter: 'in_progress' (default), 'started', 'finished', or 'all'.
+    pub status: Option<String>,
+    /// Max books to return (default 100).
+    pub limit: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DownloadAssetParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// Destination file path on disk to save the downloaded file.
+    pub output_path: String,
     /// Optional audible profile name.
     pub profile: Option<String>,
 }
@@ -575,7 +621,7 @@ impl AudibleMcpServer {
     }
 
     #[tool(
-        description = "Update the last listening position (in milliseconds) for a book in your Audible library."
+        description = "Update the last listening position (in milliseconds) for a book in your Audible library via Whispersync (PUT /1.0/lastpositions/{asin})."
     )]
     async fn update_last_position(
         &self,
@@ -583,7 +629,111 @@ impl AudibleMcpServer {
     ) -> Result<CallToolResult, McpError> {
         let client = self.resolve_client(p.profile.as_deref())?;
         let res = client
-            .update_last_position(&p.asin, p.position_ms)
+            .update_last_position(&p.asin, p.position_ms, p.acr.as_deref())
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    // --- Whispersync Cross-App Location Sync ---
+
+    #[tool(
+        description = "Get the full Whispersync playback location for a book (ms, seconds, H:MM:SS, percent complete, current chapter + offset, and ACR) across all Audible sync sources."
+    )]
+    async fn get_whispersync_position(
+        &self,
+        Parameters(p): Parameters<AsinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_whispersync_position(&p.asin)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Sync a book's Whispersync playback location with Audible so other apps open at the exact same spot. Accepts position_ms, position_seconds, position_hms ('1:23:45'), or chapter_index + chapter offset, with strategy 'push', 'furthest', or 'pull'."
+    )]
+    async fn sync_whispersync_position(
+        &self,
+        Parameters(p): Parameters<SyncWhispersyncPositionParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let req = WhispersyncSyncRequest {
+            asin: p.asin,
+            position_ms: p.position_ms,
+            position_seconds: p.position_seconds,
+            position_hms: p.position_hms,
+            chapter_index: p.chapter_index,
+            offset_in_chapter_ms: p.offset_in_chapter_ms,
+            offset_in_chapter_hms: p.offset_in_chapter_hms,
+            acr: p.acr,
+            strategy: p.strategy.unwrap_or_else(|| "push".into()),
+        };
+        let res = client
+            .sync_whispersync_position(&req)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Batch-export Whispersync playback positions across your Audible library (sorted by most recently synced) for syncing with external audiobook apps."
+    )]
+    async fn get_all_whispersync_positions(
+        &self,
+        Parameters(p): Parameters<GetAllWhispersyncPositionsParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .get_all_whispersync_positions(
+                p.status.as_deref().unwrap_or("in_progress"),
+                p.limit.unwrap_or(100),
+            )
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Export a book's bookmarks, notes, and clips as formatted Markdown with timestamps and chapter names."
+    )]
+    async fn export_annotations_markdown(
+        &self,
+        Parameters(p): Parameters<AsinParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .export_annotations_markdown(&p.asin)
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Download an Audible book's unencrypted companion PDF to a local file path."
+    )]
+    async fn download_companion_pdf(
+        &self,
+        Parameters(p): Parameters<DownloadAssetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .download_companion_pdf(&p.asin, std::path::Path::new(&p.output_path))
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(description = "Download an Audible book's cover artwork image to a local file path.")]
+    async fn download_cover(
+        &self,
+        Parameters(p): Parameters<DownloadAssetParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .download_cover(&p.asin, std::path::Path::new(&p.output_path))
             .await
             .map_err(to_mcp_err)?;
         json_result(res)
@@ -1238,7 +1388,17 @@ impl ServerHandler for AudibleMcpServer {
                 "Summary counts of your Audible library (total, finished, in progress, unstarted).",
             )
             .with_mime_type("application/json");
-        Ok(ListResourcesResult::with_all_items(vec![profiles, summary]))
+        let whispersync = Resource::new("audible://whispersync", "Whispersync Positions")
+            .with_title("Audible Whispersync Positions")
+            .with_description(
+                "Current Whispersync playback locations for in-progress books in your Audible library.",
+            )
+            .with_mime_type("application/json");
+        Ok(ListResourcesResult::with_all_items(vec![
+            profiles,
+            summary,
+            whispersync,
+        ]))
     }
 
     async fn read_resource(
@@ -1296,6 +1456,16 @@ impl ServerHandler for AudibleMcpServer {
                     "unstarted": unstarted,
                 });
                 let text = serde_json::to_string_pretty(&summary)
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri)]).into())
+            }
+            "audible://whispersync" => {
+                let client = self.resolve_client(None)?;
+                let positions = client
+                    .get_all_whispersync_positions("in_progress", 100)
+                    .await
+                    .map_err(to_mcp_err)?;
+                let text = serde_json::to_string_pretty(&positions)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
                 Ok(ReadResourceResult::new(vec![ResourceContents::text(text, uri)]).into())
             }

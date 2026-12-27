@@ -11,7 +11,7 @@ use audible_mcp::auth::{
     list_profiles_info, load_authenticator, register_device, remove_profile_from_config,
     save_profile_to_config,
 };
-use audible_mcp::client::AudibleClient;
+use audible_mcp::client::{AudibleClient, WhispersyncSyncRequest};
 use audible_mcp::crypto::AuthFileFormat;
 use audible_mcp::locale::Locale;
 use audible_mcp::server::{AudibleMcpServer, build_http_router};
@@ -145,6 +145,89 @@ enum Commands {
         #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
         password: Option<String>,
     },
+    /// Read or sync Whispersync playback locations across apps.
+    Sync {
+        /// Audible product ASIN (omit with --all to export all library positions).
+        asin: Option<String>,
+        /// Export Whispersync positions for all matching books in your library.
+        #[arg(long, default_value_t = false)]
+        all: bool,
+        /// Library filter when using --all ('in_progress', 'started', 'finished', 'all').
+        #[arg(long, default_value = "in_progress")]
+        status: String,
+        /// Max books to return with --all.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Target playback position in milliseconds.
+        #[arg(long)]
+        ms: Option<i64>,
+        /// Target playback position in seconds (float supported).
+        #[arg(long)]
+        seconds: Option<f64>,
+        /// Target playback position as 'H:MM:SS' or 'MM:SS'.
+        #[arg(long)]
+        hms: Option<String>,
+        /// 0-indexed chapter number to sync to.
+        #[arg(long)]
+        chapter: Option<usize>,
+        /// Offset within --chapter in 'MM:SS' or 'H:MM:SS'.
+        #[arg(long)]
+        chapter_offset_hms: Option<String>,
+        /// Sync strategy: 'push' (default when position given), 'furthest', or 'pull'.
+        #[arg(long)]
+        strategy: Option<String>,
+        /// Optional Audible Content Reference (ACR).
+        #[arg(long)]
+        acr: Option<String>,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Export a book's bookmarks, notes, and clips as Markdown.
+    ExportNotes {
+        /// Audible product ASIN.
+        asin: String,
+        /// Optional output Markdown file path (prints to stdout if omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Download a book's unencrypted companion PDF.
+    DownloadPdf {
+        /// Audible product ASIN.
+        asin: String,
+        /// Destination file path on disk.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Download a book's cover artwork image.
+    DownloadCover {
+        /// Audible product ASIN.
+        asin: String,
+        /// Destination file path on disk.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
 }
 
 fn prompt_password(prompt: &str) -> Result<String> {
@@ -233,6 +316,56 @@ async fn main() -> Result<()> {
             output,
             password,
         } => run_decrypt(input, output, password),
+        Commands::Sync {
+            asin,
+            all,
+            status,
+            limit,
+            ms,
+            seconds,
+            hms,
+            chapter,
+            chapter_offset_hms,
+            strategy,
+            acr,
+            profile,
+            password,
+        } => {
+            run_sync(
+                asin,
+                all,
+                &status,
+                limit,
+                ms,
+                seconds,
+                hms,
+                chapter,
+                chapter_offset_hms,
+                strategy,
+                acr,
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
+        Commands::ExportNotes {
+            asin,
+            output,
+            profile,
+            password,
+        } => run_export_notes(&asin, output, profile.as_deref(), password.as_deref()).await,
+        Commands::DownloadPdf {
+            asin,
+            output,
+            profile,
+            password,
+        } => run_download_pdf(&asin, &output, profile.as_deref(), password.as_deref()).await,
+        Commands::DownloadCover {
+            asin,
+            output,
+            profile,
+            password,
+        } => run_download_cover(&asin, &output, profile.as_deref(), password.as_deref()).await,
     }
 }
 
@@ -428,5 +561,110 @@ fn run_decrypt(input: PathBuf, output: Option<PathBuf>, password: Option<String>
         "Decrypted auth file written to: {} ({from_fmt:?} -> {to_fmt:?})",
         dest.display(),
     );
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_sync(
+    asin: Option<String>,
+    all: bool,
+    status: &str,
+    limit: usize,
+    ms: Option<i64>,
+    seconds: Option<f64>,
+    hms: Option<String>,
+    chapter: Option<usize>,
+    chapter_offset_hms: Option<String>,
+    strategy: Option<String>,
+    acr: Option<String>,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+
+    if all {
+        let res = client.get_all_whispersync_positions(status, limit).await?;
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+
+    let asin = asin.ok_or_else(|| {
+        anyhow::anyhow!("Provide an ASIN (e.g. `audible-mcp sync B001...`) or pass `--all`")
+    })?;
+
+    let has_position = ms.is_some() || seconds.is_some() || hms.is_some() || chapter.is_some();
+    if !has_position && strategy.as_deref().unwrap_or("pull") == "pull" {
+        let res = client.get_whispersync_position(&asin).await?;
+        println!("{}", serde_json::to_string_pretty(&res)?);
+        return Ok(());
+    }
+
+    let req = WhispersyncSyncRequest {
+        asin,
+        position_ms: ms,
+        position_seconds: seconds,
+        position_hms: hms,
+        chapter_index: chapter,
+        offset_in_chapter_ms: None,
+        offset_in_chapter_hms: chapter_offset_hms,
+        acr,
+        strategy: strategy.unwrap_or_else(|| "push".into()),
+    };
+    let res = client.sync_whispersync_position(&req).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+async fn run_export_notes(
+    asin: &str,
+    output: Option<PathBuf>,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client.export_annotations_markdown(asin).await?;
+    let md = res
+        .get("markdown")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    if let Some(path) = output {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, md)?;
+        eprintln!("Exported annotations Markdown to: {}", path.display());
+    } else {
+        print!("{md}");
+    }
+    Ok(())
+}
+
+async fn run_download_pdf(
+    asin: &str,
+    output: &std::path::Path,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client.download_companion_pdf(asin, output).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+async fn run_download_cover(
+    asin: &str,
+    output: &std::path::Path,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client.download_cover(asin, output).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }

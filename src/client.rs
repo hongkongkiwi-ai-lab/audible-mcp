@@ -30,6 +30,101 @@ pub fn ms_to_hms(ms: Option<i64>) -> Option<String> {
     }
 }
 
+/// Parse a human-readable timestamp (`"H:MM:SS"`, `"MM:SS"`, `"SS"`, or fractional `"H:MM:SS.mmm"`)
+/// into milliseconds.
+pub fn parse_hms_to_ms(input: &str) -> Result<i64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(AudibleError::InvalidInput(
+            "Timestamp cannot be empty".into(),
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() > 3 {
+        return Err(AudibleError::InvalidInput(format!(
+            "Invalid timestamp '{input}': expected SS, MM:SS, or H:MM:SS"
+        )));
+    }
+    let parse_f64 = |s: &str| -> Result<f64> {
+        let v: f64 = s.trim().parse().map_err(|_| {
+            AudibleError::InvalidInput(format!("Invalid numeric component '{s}' in '{input}'"))
+        })?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(AudibleError::InvalidInput(format!(
+                "Negative or non-finite value in timestamp '{input}'"
+            )));
+        }
+        Ok(v)
+    };
+    let total_seconds = match parts.len() {
+        1 => parse_f64(parts[0])?,
+        2 => parse_f64(parts[0])? * 60.0 + parse_f64(parts[1])?,
+        3 => parse_f64(parts[0])? * 3600.0 + parse_f64(parts[1])? * 60.0 + parse_f64(parts[2])?,
+        _ => unreachable!(),
+    };
+    Ok((total_seconds * 1000.0).round() as i64)
+}
+
+/// Resolve which chapter contains `position_ms` given a list of formatted chapter objects
+/// (each with `title`, `start_offset_ms`, and `length_ms`).
+pub fn find_chapter_for_position(chapters: &[Value], position_ms: i64) -> Option<Value> {
+    if chapters.is_empty() {
+        return None;
+    }
+    let pos = position_ms.max(0);
+    let mut matched_idx = 0usize;
+    for (idx, ch) in chapters.iter().enumerate() {
+        let start = ch
+            .get("start_offset_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let len = ch.get("length_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        if pos >= start {
+            matched_idx = idx;
+            if len > 0 && pos < start + len {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    let ch = &chapters[matched_idx];
+    let start_ms = ch
+        .get("start_offset_ms")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let len_ms = ch.get("length_ms").and_then(|v| v.as_i64());
+    let offset_ms = (pos - start_ms).max(0);
+    let remaining_ms = len_ms.map(|l| (l - offset_ms).max(0));
+    Some(json!({
+        "chapter_index": matched_idx,
+        "chapter_number": matched_idx + 1,
+        "title": ch.get("title"),
+        "start_offset_ms": start_ms,
+        "start_hms": ms_to_hms(Some(start_ms)),
+        "length_ms": len_ms,
+        "length_hms": ms_to_hms(len_ms),
+        "offset_in_chapter_ms": offset_ms,
+        "offset_in_chapter_hms": ms_to_hms(Some(offset_ms)),
+        "remaining_in_chapter_ms": remaining_ms,
+        "remaining_in_chapter_hms": ms_to_hms(remaining_ms),
+    }))
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct WhispersyncSyncRequest {
+    pub asin: String,
+    pub position_ms: Option<i64>,
+    pub position_seconds: Option<f64>,
+    pub position_hms: Option<String>,
+    pub chapter_index: Option<usize>,
+    pub offset_in_chapter_ms: Option<i64>,
+    pub offset_in_chapter_hms: Option<String>,
+    pub acr: Option<String>,
+    /// `"push"` (default), `"furthest"`, or `"pull"`
+    pub strategy: String,
+}
+
 pub fn extract_names(entries: Option<&Value>) -> Vec<String> {
     entries
         .and_then(|v| v.as_array())
@@ -684,8 +779,15 @@ impl AudibleClient {
             })
         });
 
+        let acr = cm
+            .get("content_reference")
+            .and_then(|cr| cr.get("acr"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
         Ok(json!({
             "asin": asin,
+            "acr": acr,
             "runtime_length_ms": runtime_ms,
             "runtime_hms": ms_to_hms(runtime_ms),
             "brand_intro_duration_ms": ci.and_then(|c| c.get("brandIntroDurationMs")),
@@ -790,10 +892,24 @@ impl AudibleClient {
         }))
     }
 
-    pub async fn update_last_position(&self, asin: &str, position_ms: i64) -> Result<Value> {
+    pub async fn update_last_position(
+        &self,
+        asin: &str,
+        position_ms: i64,
+        acr: Option<&str>,
+    ) -> Result<Value> {
+        let resolved_acr = match acr.filter(|s| !s.trim().is_empty()) {
+            Some(a) => a.to_string(),
+            None => self
+                .get_book_chapters(asin)
+                .await
+                .ok()
+                .and_then(|v| v.get("acr").and_then(|a| a.as_str()).map(String::from))
+                .unwrap_or_default(),
+        };
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let body = json!({
-            "acr": "",
+            "acr": resolved_acr,
             "asin": asin,
             "position_ms": position_ms,
             "timestamp": now,
@@ -801,7 +917,7 @@ impl AudibleClient {
         let resp = self
             .signed_request(
                 Method::PUT,
-                &format!("annotations/lastpositions/{asin}"),
+                &format!("lastpositions/{asin}"),
                 &[],
                 Some(&body),
                 &[],
@@ -809,9 +925,556 @@ impl AudibleClient {
             .await?;
         Ok(json!({
             "asin": asin,
+            "acr": resolved_acr,
             "position_ms": position_ms,
+            "position_seconds": (position_ms as f64) / 1000.0,
             "position_hms": ms_to_hms(Some(position_ms)),
+            "timestamp": now,
             "response": resp,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Whispersync Cross-App Location Sync
+    // ------------------------------------------------------------------
+
+    /// Fetch the full Whispersync playback location for a book, combining
+    /// `annotations/lastpositions`, `content/{asin}/metadata` (chapters + ACR),
+    /// and FionaCDE Sidecar `lastPositionHeard`.
+    pub async fn get_whispersync_position(&self, asin: &str) -> Result<Value> {
+        let asins = vec![asin.to_string()];
+        let (last_pos_res, chapters_res, sidecar_res) = tokio::join!(
+            self.batch_last_positions(&asins),
+            self.get_book_chapters(asin),
+            self.get_book_annotations(asin),
+        );
+
+        let lp_map = last_pos_res.unwrap_or_default();
+        let lp = lp_map.get(asin);
+        let lp_ms = lp
+            .and_then(|p| p.get("position_ms"))
+            .and_then(|v| v.as_i64());
+
+        let chapters_val = chapters_res.ok();
+        let acr = chapters_val
+            .as_ref()
+            .and_then(|c| c.get("acr"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let runtime_ms = chapters_val
+            .as_ref()
+            .and_then(|c| c.get("runtime_length_ms"))
+            .and_then(|v| v.as_i64());
+        let chapters = chapters_val
+            .as_ref()
+            .and_then(|c| c.get("chapters"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let meta_lp = chapters_val
+            .as_ref()
+            .and_then(|c| c.get("last_position_heard"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let meta_ms = meta_lp
+            .as_ref()
+            .and_then(|p| p.get("position_ms"))
+            .and_then(|v| v.as_i64());
+
+        let sidecar_lp = sidecar_res
+            .ok()
+            .and_then(|s| s.get("last_position_heard").cloned())
+            .filter(|v| !v.is_null());
+        let sidecar_ms = sidecar_lp
+            .as_ref()
+            .and_then(|p| p.get("position_ms"))
+            .and_then(|v| v.as_i64());
+
+        let canonical_ms = lp_ms.or(meta_ms).or(sidecar_ms);
+        let last_updated = lp
+            .and_then(|p| p.get("last_updated"))
+            .or_else(|| meta_lp.as_ref().and_then(|p| p.get("last_updated")))
+            .cloned();
+        let status = lp
+            .and_then(|p| p.get("status"))
+            .or_else(|| meta_lp.as_ref().and_then(|p| p.get("status")))
+            .or_else(|| sidecar_lp.as_ref().and_then(|p| p.get("status")))
+            .cloned();
+
+        let percent_complete = match (canonical_ms, runtime_ms) {
+            (Some(pos), Some(rt)) if rt > 0 => {
+                Some(((pos as f64 / rt as f64) * 10000.0).round() / 100.0)
+            }
+            _ => None,
+        };
+        let current_chapter =
+            canonical_ms.and_then(|pos| find_chapter_for_position(&chapters, pos));
+
+        Ok(json!({
+            "asin": asin,
+            "acr": acr,
+            "position_ms": canonical_ms,
+            "position_seconds": canonical_ms.map(|m| (m as f64) / 1000.0),
+            "position_hms": ms_to_hms(canonical_ms),
+            "runtime_ms": runtime_ms,
+            "runtime_hms": ms_to_hms(runtime_ms),
+            "percent_complete": percent_complete,
+            "last_updated": last_updated,
+            "status": status,
+            "current_chapter": current_chapter,
+            "chapter_count": chapters.len(),
+            "sources": {
+                "lastpositions": lp.cloned(),
+                "content_metadata": meta_lp,
+                "sidecar": sidecar_lp,
+            },
+        }))
+    }
+
+    /// Synchronize a playback position with Audible Whispersync using flexible
+    /// position inputs (`position_ms`, `position_seconds`, `position_hms`, or
+    /// `chapter_index` + chapter offset) and strategy (`"push"`, `"furthest"`, `"pull"`).
+    pub async fn sync_whispersync_position(&self, req: &WhispersyncSyncRequest) -> Result<Value> {
+        let strategy = if req.strategy.trim().is_empty() {
+            "push".to_string()
+        } else {
+            req.strategy.trim().to_ascii_lowercase()
+        };
+
+        if strategy == "pull" {
+            let mut remote = self.get_whispersync_position(&req.asin).await?;
+            if let Some(obj) = remote.as_object_mut() {
+                obj.insert("action".into(), json!("pulled"));
+            }
+            return Ok(remote);
+        }
+
+        if strategy != "push" && strategy != "furthest" {
+            return Err(AudibleError::InvalidInput(format!(
+                "Unsupported sync strategy '{strategy}'. Expected 'push', 'furthest', or 'pull'"
+            )));
+        }
+
+        // Fetch chapters metadata once if we need chapter lookup or ACR resolution.
+        let need_chapters =
+            req.chapter_index.is_some() || req.acr.as_deref().unwrap_or("").trim().is_empty();
+        let chapters_meta = if need_chapters {
+            self.get_book_chapters(&req.asin).await.ok()
+        } else {
+            None
+        };
+        let chapters = chapters_meta
+            .as_ref()
+            .and_then(|c| c.get("chapters"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // Resolve target position_ms from the provided input fields.
+        let target_ms: i64 = if let Some(ms) = req.position_ms {
+            if ms < 0 {
+                return Err(AudibleError::InvalidInput(
+                    "position_ms cannot be negative".into(),
+                ));
+            }
+            ms
+        } else if let Some(secs) = req.position_seconds {
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(AudibleError::InvalidInput(
+                    "position_seconds must be a non-negative finite number".into(),
+                ));
+            }
+            (secs * 1000.0).round() as i64
+        } else if let Some(hms) = req.position_hms.as_deref() {
+            parse_hms_to_ms(hms)?
+        } else if let Some(ch_idx) = req.chapter_index {
+            let ch = chapters.get(ch_idx).ok_or_else(|| {
+                AudibleError::InvalidInput(format!(
+                    "chapter_index {ch_idx} out of range (book has {} chapters)",
+                    chapters.len()
+                ))
+            })?;
+            let start_ms = ch
+                .get("start_offset_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let offset_ms = if let Some(oms) = req.offset_in_chapter_ms {
+                oms.max(0)
+            } else if let Some(ohms) = req.offset_in_chapter_hms.as_deref() {
+                parse_hms_to_ms(ohms)?
+            } else {
+                0
+            };
+            start_ms + offset_ms
+        } else {
+            return Err(AudibleError::InvalidInput(
+                "Provide one of position_ms, position_seconds, position_hms, or chapter_index"
+                    .into(),
+            ));
+        };
+
+        let resolved_acr = req
+            .acr
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .or_else(|| {
+                chapters_meta
+                    .as_ref()
+                    .and_then(|c| c.get("acr"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
+
+        if strategy == "furthest" {
+            let remote = self.get_whispersync_position(&req.asin).await?;
+            let remote_ms = remote
+                .get("position_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            if remote_ms >= target_ms {
+                return Ok(json!({
+                    "asin": req.asin,
+                    "action": "pull_recommended",
+                    "local_position_ms": target_ms,
+                    "local_position_hms": ms_to_hms(Some(target_ms)),
+                    "remote_position_ms": remote_ms,
+                    "remote_position_hms": ms_to_hms(Some(remote_ms)),
+                    "delta_ms": remote_ms - target_ms,
+                    "remote": remote,
+                }));
+            }
+            let effective_acr = resolved_acr
+                .as_deref()
+                .or_else(|| remote.get("acr").and_then(|v| v.as_str()));
+            let update_resp = self
+                .update_last_position(&req.asin, target_ms, effective_acr)
+                .await?;
+            let current_chapter = find_chapter_for_position(&chapters, target_ms);
+            return Ok(json!({
+                "asin": req.asin,
+                "action": "pushed",
+                "previous_remote_ms": remote_ms,
+                "position_ms": target_ms,
+                "position_seconds": (target_ms as f64) / 1000.0,
+                "position_hms": ms_to_hms(Some(target_ms)),
+                "delta_ms": target_ms - remote_ms,
+                "acr": update_resp.get("acr"),
+                "current_chapter": current_chapter,
+                "update_response": update_resp.get("response"),
+            }));
+        }
+
+        let update_resp = self
+            .update_last_position(&req.asin, target_ms, resolved_acr.as_deref())
+            .await?;
+        let current_chapter = find_chapter_for_position(&chapters, target_ms);
+        Ok(json!({
+            "asin": req.asin,
+            "action": "pushed",
+            "position_ms": target_ms,
+            "position_seconds": (target_ms as f64) / 1000.0,
+            "position_hms": ms_to_hms(Some(target_ms)),
+            "acr": update_resp.get("acr"),
+            "current_chapter": current_chapter,
+            "update_response": update_resp.get("response"),
+        }))
+    }
+
+    /// Batch-export Whispersync playback locations across the user's library for
+    /// syncing with external audiobook apps.
+    pub async fn get_all_whispersync_positions(&self, status: &str, limit: usize) -> Result<Value> {
+        let items = self.fetch_all_library_items("-PurchaseDate").await?;
+        let asins: Vec<String> = items
+            .iter()
+            .filter_map(|b| b.get("asin").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+
+        let positions = if asins.is_empty() {
+            HashMap::new()
+        } else {
+            self.batch_last_positions(&asins).await.unwrap_or_default()
+        };
+
+        let st = status.to_ascii_lowercase();
+        let mut entries: Vec<(String, Value)> = Vec::new();
+        for book in &items {
+            let asin = match book.get("asin").and_then(|v| v.as_str()) {
+                Some(a) => a,
+                None => continue,
+            };
+            let pos = positions.get(asin);
+            let is_fin = book
+                .get("is_finished")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let pct = book
+                .get("percent_complete")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let pos_ms = pos
+                .and_then(|p| p.get("position_ms"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let last_updated = pos
+                .and_then(|p| p.get("last_updated"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let sync_status = pos.and_then(|p| p.get("status")).cloned();
+
+            match st.as_str() {
+                "in_progress" => {
+                    if is_fin || (pct <= 0.0 && pos_ms <= 0) {
+                        continue;
+                    }
+                }
+                "finished" => {
+                    if !is_fin {
+                        continue;
+                    }
+                }
+                "started" | "listened" => {
+                    if !is_fin && pct <= 0.0 && pos_ms <= 0 && last_updated.is_empty() {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+
+            let runtime_min = book.get("runtime_length_min").and_then(|v| v.as_i64());
+            let runtime_ms = runtime_min.map(|m| m * 60_000);
+            let sort_key = if !last_updated.is_empty() {
+                last_updated.to_string()
+            } else {
+                book.get("purchase_date")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+
+            entries.push((
+                sort_key,
+                json!({
+                    "asin": asin,
+                    "title": book.get("title"),
+                    "authors": extract_names(book.get("authors")),
+                    "position_ms": pos_ms,
+                    "position_seconds": (pos_ms as f64) / 1000.0,
+                    "position_hms": ms_to_hms(Some(pos_ms)),
+                    "runtime_ms": runtime_ms,
+                    "runtime_hms": ms_to_hms(runtime_ms),
+                    "percent_complete": pct,
+                    "is_finished": is_fin,
+                    "last_updated": if last_updated.is_empty() { Value::Null } else { json!(last_updated) },
+                    "status": sync_status,
+                }),
+            ));
+        }
+
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        let total_matching = entries.len();
+        let cap = if limit == 0 { 100 } else { limit };
+        let sliced: Vec<Value> = entries.into_iter().take(cap).map(|(_, v)| v).collect();
+
+        Ok(json!({
+            "status_filter": status,
+            "total_matching": total_matching,
+            "returned": sliced.len(),
+            "positions": sliced,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Markdown Annotations Export & Non-DRM Asset Downloads
+    // ------------------------------------------------------------------
+
+    /// Export a book's bookmarks, notes, and clips as clean Markdown with
+    /// chapter context and timestamps.
+    pub async fn export_annotations_markdown(&self, asin: &str) -> Result<Value> {
+        let (details_res, chapters_res, ann_res) = tokio::join!(
+            self.get_book_details(asin, false, false),
+            self.get_book_chapters(asin),
+            self.get_book_annotations(asin),
+        );
+
+        let details = details_res.ok();
+        let title = details
+            .as_ref()
+            .and_then(|d| d.get("title"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(asin);
+        let authors: Vec<String> = details
+            .as_ref()
+            .and_then(|d| d.get("authors"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let chapters = chapters_res
+            .ok()
+            .and_then(|c| c.get("chapters").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+
+        let ann = ann_res?;
+        let records = ann
+            .get("annotations")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut md = format!("# {title}\n\n");
+        if !authors.is_empty() {
+            md.push_str(&format!("- **Author(s):** {}\n", authors.join(", ")));
+        }
+        md.push_str(&format!("- **ASIN:** `{asin}`\n"));
+        if let Some(lp) = ann.get("last_position_heard").filter(|v| !v.is_null())
+            && let Some(hms) = lp.get("position_hms").and_then(|v| v.as_str())
+        {
+            md.push_str(&format!("- **Last Position Heard:** {hms}\n"));
+        }
+        md.push_str(&format!("- **Annotations:** {}\n\n", records.len()));
+
+        if records.is_empty() {
+            md.push_str("_No bookmarks, notes, or clips found for this title._\n");
+        } else {
+            md.push_str("## Bookmarks & Notes\n\n");
+            for rec in &records {
+                let kind = rec
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("bookmark");
+                let start_ms = rec.get("start_position_ms").and_then(|v| v.as_i64());
+                let start_hms = rec
+                    .get("start_hms")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("00:00");
+                let end_hms = rec.get("end_hms").and_then(|v| v.as_str());
+                let ch_label = start_ms
+                    .and_then(|ms| find_chapter_for_position(&chapters, ms))
+                    .and_then(|c| c.get("title").and_then(|t| t.as_str()).map(String::from));
+
+                let range = match end_hms {
+                    Some(end) if end != start_hms => format!("{start_hms}–{end}"),
+                    _ => start_hms.to_string(),
+                };
+                match ch_label {
+                    Some(ch) => md.push_str(&format!("- **[{range}]** ({kind} · *{ch}*)")),
+                    None => md.push_str(&format!("- **[{range}]** ({kind})")),
+                }
+                if let Some(text) = rec
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    md.push_str(&format!(": {text}"));
+                }
+                md.push('\n');
+            }
+        }
+
+        Ok(json!({
+            "asin": asin,
+            "title": title,
+            "annotation_count": records.len(),
+            "markdown": md,
+        }))
+    }
+
+    /// Download a book's unencrypted companion PDF to a local file path.
+    pub async fn download_companion_pdf(
+        &self,
+        asin: &str,
+        output_path: &std::path::Path,
+    ) -> Result<Value> {
+        let info = self.get_companion_pdf(asin).await?;
+        let url = info
+            .get("pdf_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                info.get("companion_urls")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+            })
+            .ok_or_else(|| {
+                AudibleError::InvalidInput(format!("No companion PDF available for ASIN '{asin}'"))
+            })?
+            .to_string();
+
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let bytes = resp.bytes().await?;
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(output_path, &bytes)?;
+
+        Ok(json!({
+            "asin": asin,
+            "title": info.get("title"),
+            "url": url,
+            "output_path": output_path.to_string_lossy(),
+            "bytes_written": bytes.len(),
+        }))
+    }
+
+    /// Download a book's cover artwork image to a local file path.
+    pub async fn download_cover(&self, asin: &str, output_path: &std::path::Path) -> Result<Value> {
+        let details = self.get_book_details(asin, false, false).await?;
+        let url = details
+            .get("cover_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AudibleError::InvalidInput(format!(
+                    "No cover image URL available for ASIN '{asin}'"
+                ))
+            })?
+            .to_string();
+
+        let resp = self.http.get(&url).send().await?;
+        let status = resp.status();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let bytes = resp.bytes().await?;
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(output_path, &bytes)?;
+
+        Ok(json!({
+            "asin": asin,
+            "title": details.get("title"),
+            "url": url,
+            "content_type": content_type,
+            "output_path": output_path.to_string_lossy(),
+            "bytes_written": bytes.len(),
         }))
     }
 

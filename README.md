@@ -6,11 +6,11 @@ Implements Audible's internal API, RSA-SHA256 ADP request signing, OAuth PKCE br
 
 ## Features
 
-- **43 MCP Tools** covering library browsing/management, podcast episodes, companion PDFs, content licenses & ADRM voucher decryption, activation bytes, chapters, FionaCDE Sidecar bookmarks/notes/clips, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
-- **2 MCP Resources**: `audible://profiles` and `audible://library/summary`.
+- **49 MCP Tools** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), Markdown bookmark/note/clip export, unencrypted companion PDF & cover art downloads, podcast episodes, content licenses, chapters, FionaCDE Sidecar annotations, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
+- **3 MCP Resources**: `audible://profiles`, `audible://library/summary`, and `audible://whispersync`.
 - **Lazy Loading Mode (`--lazy` / `AUDIBLE_MCP_LAZY=1`)**:
   - **Lazy Client Cache**: Zero auth file I/O or network calls at server startup; clients are lazily decrypted and cached per profile on first tool call.
-  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke any of the 43 Audible tools on demand.
+  - **Lazy Tool Discovery**: Exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`) so LLM clients load minimal schema tokens up front and dynamically discover/invoke any of the 49 Audible tools on demand.
 - **Stdio & Streamable HTTP** transports (`--transport stdio` or `--transport http` / `streamable-http`), with `GET /health` and optional Bearer token authentication (`--bearer-token` / `AUDIBLE_MCP_AUTH_TOKEN`).
 - **Drop-in `audible-cli` compatibility**: Reads existing `~/.audible/config.toml` profiles and plaintext, `json`-encrypted, or `bytes`-encrypted auth files, plus built-in `auth`, `logout`/`deregister`, `encrypt`, `decrypt`, and `doctor` CLI subcommands.
 
@@ -62,7 +62,30 @@ audible-mcp decrypt ~/.audible/default.json
 audible-mcp logout --profile default --purge
 ```
 
-### 3. Configure Your MCP Client (Stdio)
+### 3. Whispersync CLI, Notes Export & Non-DRM Downloads
+
+```bash
+# Read current Whispersync position (with chapter + offset and ACR)
+audible-mcp sync B002V5BI6O
+
+# Push a position from another app (supports --ms, --seconds, --hms, or --chapter + --chapter-offset-hms)
+audible-mcp sync B002V5BI6O --hms 1:23:45 --strategy furthest
+
+# Sync by chapter index (0-based) + offset
+audible-mcp sync B002V5BI6O --chapter 4 --chapter-offset-hms 05:30
+
+# Batch-export Whispersync positions for all in-progress books
+audible-mcp sync --all --status in_progress
+
+# Export bookmarks, notes, and clips to Markdown
+audible-mcp export-notes B002V5BI6O -o notes.md
+
+# Download unencrypted companion PDF or cover artwork
+audible-mcp download-pdf B002V5BI6O -o guide.pdf
+audible-mcp download-cover B002V5BI6O -o cover.jpg
+```
+
+### 4. Configure Your MCP Client (Stdio)
 
 Add to Claude Desktop, Cursor, or any MCP host:
 
@@ -77,7 +100,7 @@ Add to Claude Desktop, Cursor, or any MCP host:
 }
 ```
 
-Enable lazy tool loading (3 meta-tools instead of 43 full schemas):
+Enable lazy tool loading (3 meta-tools instead of 49 full schemas):
 
 ```json
 {
@@ -90,7 +113,7 @@ Enable lazy tool loading (3 meta-tools instead of 43 full schemas):
 }
 ```
 
-### 4. Streamable HTTP Mode
+### 5. Streamable HTTP Mode
 
 ```bash
 audible-mcp serve --transport http --host 127.0.0.1 --port 8000 --lazy
@@ -114,23 +137,25 @@ AUDIBLE_MCP_AUTH_TOKEN=my-secret-token audible-mcp serve --transport http --port
 - `AUDIBLE_MCP_LAZY`: Set to `1` / `true` to enable lazy tool-loading mode
 - `AUDIBLE_MCP_AUTH_TOKEN`: Require `Authorization: Bearer <token>` on HTTP `/mcp` requests
 
-## Available MCP Tools (43)
+## Available MCP Tools (49)
 
 | Category | Tools |
 |---|---|
-| **Library, Plus & DRM** | `get_library`, `add_to_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `get_podcast_episodes`, `get_companion_pdf`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`, `update_last_position` |
-| **Listening History & Stats** | `get_listening_history`, `get_last_positions`, `get_listening_stats`, `get_badges` |
+| **Whispersync & Cross-App Sync** | `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions` |
+| **Library, Plus & Non-DRM Assets** | `get_library`, `add_to_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
+| **Listening History & Stats** | `get_listening_history`, `get_listening_stats`, `get_badges` |
 | **Catalog & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
 | **Wishlist** | `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist` |
 | **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection` |
 | **Account, Auth & Raw API** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
 
-When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 43 tools above.
+When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 49 tools above.
 
-## MCP Resources (2)
+## MCP Resources (3)
 
 - `audible://profiles` — Configured Audible profiles, auth file formats, and environment status (no secrets)
 - `audible://library/summary` — Total, finished, in-progress, and unstarted book counts
+- `audible://whispersync` — Current Whispersync playback locations for in-progress books
 
 ## Development & Tests
 

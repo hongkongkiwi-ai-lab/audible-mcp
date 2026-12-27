@@ -4,7 +4,10 @@ use audible_mcp::auth::{
     extract_authorization_code, load_config_file, remove_profile_from_config, resolve_auth_config,
     save_profile_to_config,
 };
-use audible_mcp::client::{AudibleClient, CatalogQuery, LibraryQuery, format_book, ms_to_hms};
+use audible_mcp::client::{
+    AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest, find_chapter_for_position,
+    format_book, ms_to_hms, parse_hms_to_ms,
+};
 use audible_mcp::crypto::{
     AuthFileFormat, decrypt_adrm_voucher, decrypt_auth_bytes, decrypt_auth_json,
     detect_auth_file_format, encrypt_auth_bytes, encrypt_auth_json, extract_activation_bytes,
@@ -394,13 +397,13 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
 
     let client = ().serve(client_io).await.expect("connect MCP client");
 
-    // 1. Verify all 43 tools are exposed in eager mode
+    // 1. Verify all 49 tools are exposed in eager mode
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         tool_names.len(),
-        43,
-        "expected 43 tools, got {}: {:?}",
+        49,
+        "expected 49 tools, got {}: {:?}",
         tool_names.len(),
         tool_names
     );
@@ -424,6 +427,12 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "get_activation_bytes",
         "mark_book_finished",
         "update_last_position",
+        "get_whispersync_position",
+        "sync_whispersync_position",
+        "get_all_whispersync_positions",
+        "export_annotations_markdown",
+        "download_companion_pdf",
+        "download_cover",
         "get_listening_history",
         "get_last_positions",
         "get_listening_stats",
@@ -458,6 +467,7 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         .await
         .expect("list_all_resources");
     let uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    assert!(uris.contains(&"audible://whispersync"));
     assert!(uris.contains(&"audible://profiles"));
     assert!(uris.contains(&"audible://library/summary"));
 
@@ -899,7 +909,7 @@ async fn test_mcp_lazy_mode_meta_tools_and_zero_startup_io() {
         .expect("search_tools");
     let search_json: Value =
         serde_json::from_str(search_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(search_json["total_tools"], 43);
+    assert_eq!(search_json["total_tools"], 49);
     assert!(
         search_json["tools"]
             .as_array()
@@ -1014,4 +1024,230 @@ async fn test_http_transport_health_bearer_auth_and_mcp_initialize() {
     );
 
     srv_handle.abort();
+}
+
+#[test]
+fn test_parse_hms_and_chapter_resolution() {
+    assert_eq!(parse_hms_to_ms("90").unwrap(), 90_000);
+    assert_eq!(parse_hms_to_ms("1:05").unwrap(), 65_000);
+    assert_eq!(parse_hms_to_ms("1:01:01").unwrap(), 3_661_000);
+    assert_eq!(parse_hms_to_ms("0:02:30.5").unwrap(), 150_500);
+    assert!(parse_hms_to_ms("").is_err());
+    assert!(parse_hms_to_ms("-5:00").is_err());
+    assert!(parse_hms_to_ms("1:2:3:4").is_err());
+
+    let chapters = vec![
+        json!({"title": "Intro", "start_offset_ms": 0, "length_ms": 60_000}),
+        json!({"title": "Chapter 1", "start_offset_ms": 60_000, "length_ms": 300_000}),
+        json!({"title": "Chapter 2", "start_offset_ms": 360_000, "length_ms": 240_000}),
+    ];
+    let ch = find_chapter_for_position(&chapters, 125_000).expect("chapter match");
+    assert_eq!(ch["chapter_index"], 1);
+    assert_eq!(ch["chapter_number"], 2);
+    assert_eq!(ch["title"], "Chapter 1");
+    assert_eq!(ch["offset_in_chapter_ms"], 65_000);
+    assert_eq!(ch["offset_in_chapter_hms"], "01:05");
+    assert_eq!(ch["remaining_in_chapter_ms"], 235_000);
+}
+
+#[tokio::test]
+async fn test_whispersync_get_sync_batch_markdown_and_non_drm_downloads() {
+    let mock_server = MockServer::start().await;
+    let (_, pem) = generate_test_rsa_pem();
+    let auth = make_test_authenticator(&pem);
+    let client = AudibleClient::from_authenticator(auth, None)
+        .expect("client")
+        .with_base_urls(mock_server.uri(), format!("{}/sidecar", mock_server.uri()));
+
+    // 1. Mock lastpositions (GET + PUT)
+    Mock::given(method("GET"))
+        .and(path("/1.0/annotations/lastpositions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "asin_last_position_heard_annots": [
+                {
+                    "asin": "B001",
+                    "last_position_heard": {
+                        "position_ms": 180_000,
+                        "last_updated": "2026-12-27T10:00:00Z",
+                        "status": "Sync"
+                    }
+                }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("PUT"))
+        .and(path("/1.0/lastpositions/B001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "asin": "B001",
+            "status": "Synced"
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 2. Mock content metadata (ACR + chapters)
+    Mock::given(method("GET"))
+        .and(path("/1.0/content/B001/metadata"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content_metadata": {
+                "content_reference": {"acr": "CR!TEST_ACR_123"},
+                "last_position_heard": {
+                    "position_ms": 180_000,
+                    "last_updated": "2026-12-27T10:00:00Z",
+                    "status": "Sync"
+                },
+                "chapter_info": {
+                    "runtime_length_ms": 600_000,
+                    "chapters": [
+                        {"title": "Opening", "start_offset_ms": 0, "length_ms": 60_000},
+                        {"title": "Chapter 1", "start_offset_ms": 60_000, "length_ms": 300_000},
+                        {"title": "Chapter 2", "start_offset_ms": 360_000, "length_ms": 240_000}
+                    ]
+                }
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 3. Mock Sidecar annotations
+    Mock::given(method("GET"))
+        .and(path("/sidecar"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "payload": {
+                "lastPositionHeard": {"position": "180000", "status": "Sync"},
+                "records": [
+                    {
+                        "type": "audible.note",
+                        "startPosition": "120000",
+                        "text": "Key quote here"
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // 4. Mock library + book details + companion PDF + cover image
+    Mock::given(method("GET"))
+        .and(path("/1.0/library"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [
+                {
+                    "asin": "B001",
+                    "title": "Syncable Book",
+                    "authors": [{"name": "Jane Author"}],
+                    "runtime_length_min": 10,
+                    "is_finished": false,
+                    "percent_complete": 30.0
+                }
+            ]
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/1.0/library/B001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "item": {
+                "asin": "B001",
+                "title": "Syncable Book",
+                "authors": [{"name": "Jane Author"}],
+                "pdf_url": format!("{}/files/guide.pdf", mock_server.uri()),
+                "product_images": {"500": format!("{}/files/cover.jpg", mock_server.uri())}
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/files/guide.pdf"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"%PDF-1.4 sample".to_vec()))
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/files/cover.jpg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/jpeg")
+                .set_body_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0]),
+        )
+        .mount(&mock_server)
+        .await;
+
+    // A. Full Whispersync position read
+    let pos = client.get_whispersync_position("B001").await.unwrap();
+    assert_eq!(pos["position_ms"], 180_000);
+    assert_eq!(pos["position_hms"], "03:00");
+    assert_eq!(pos["acr"], "CR!TEST_ACR_123");
+    assert_eq!(pos["percent_complete"], 30.0);
+    assert_eq!(pos["current_chapter"]["title"], "Chapter 1");
+    assert_eq!(pos["current_chapter"]["offset_in_chapter_ms"], 120_000);
+
+    // B. Furthest strategy when local (1:00) is behind cloud (3:00) -> pull_recommended
+    let behind = client
+        .sync_whispersync_position(&WhispersyncSyncRequest {
+            asin: "B001".into(),
+            position_hms: Some("01:00".into()),
+            strategy: "furthest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(behind["action"], "pull_recommended");
+    assert_eq!(behind["delta_ms"], 120_000);
+
+    // C. Chapter-aware push (Chapter index 2 + 00:30 = 360_000 + 30_000 = 390_000ms)
+    let pushed = client
+        .sync_whispersync_position(&WhispersyncSyncRequest {
+            asin: "B001".into(),
+            chapter_index: Some(2),
+            offset_in_chapter_hms: Some("00:30".into()),
+            strategy: "furthest".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pushed["action"], "pushed");
+    assert_eq!(pushed["position_ms"], 390_000);
+    assert_eq!(pushed["position_hms"], "06:30");
+    assert_eq!(pushed["acr"], "CR!TEST_ACR_123");
+    assert_eq!(pushed["current_chapter"]["title"], "Chapter 2");
+
+    // D. Batch export all Whispersync positions
+    let batch = client
+        .get_all_whispersync_positions("in_progress", 50)
+        .await
+        .unwrap();
+    assert_eq!(batch["returned"], 1);
+    assert_eq!(batch["positions"][0]["asin"], "B001");
+    assert_eq!(batch["positions"][0]["position_ms"], 180_000);
+
+    // E. Markdown annotations export
+    let md = client.export_annotations_markdown("B001").await.unwrap();
+    assert_eq!(md["annotation_count"], 1);
+    let md_text = md["markdown"].as_str().unwrap();
+    assert!(md_text.contains("# Syncable Book"));
+    assert!(md_text.contains("Chapter 1"));
+    assert!(md_text.contains("Key quote here"));
+
+    // F. Non-DRM companion PDF & cover downloads
+    let dir = tempfile::tempdir().unwrap();
+    let pdf_path = dir.path().join("guide.pdf");
+    let pdf_res = client
+        .download_companion_pdf("B001", &pdf_path)
+        .await
+        .unwrap();
+    assert_eq!(pdf_res["bytes_written"], 15);
+    assert_eq!(std::fs::read(&pdf_path).unwrap(), b"%PDF-1.4 sample");
+
+    let cover_path = dir.path().join("cover.jpg");
+    let cover_res = client.download_cover("B001", &cover_path).await.unwrap();
+    assert_eq!(cover_res["bytes_written"], 4);
+    assert_eq!(cover_res["content_type"], "image/jpeg");
+    assert_eq!(
+        std::fs::read(&cover_path).unwrap(),
+        vec![0xFF, 0xD8, 0xFF, 0xE0]
+    );
 }
