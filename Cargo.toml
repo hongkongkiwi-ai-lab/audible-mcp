@@ -60,6 +60,7 @@ tracing = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rmcp = { version = "3.17", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 subtle = "2.6"
@@ -82,6 +83,5 @@ uuid = { version = "1", features = ["js"] }
 chrono = { version = "0.4", features = ["serde", "wasmbind"] }
 
 [dev-dependencies]
-tempfile = "3"
 wiremock = "0.6"
 rmcp = { version = "3.17", features = ["client", "transport-child-process"] }

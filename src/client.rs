@@ -1092,7 +1092,12 @@ impl AudibleClient {
             .chain(extra_episodes.iter())
             .filter(|book| {
                 if let Some(ql) = &q_lower {
-                    let mut haystack = String::new();
+                    let mut haystack = book
+                        .get("asin")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    haystack.push(' ');
                     if let Some(t) = book.get("title").and_then(|v| v.as_str()) {
                         haystack.push_str(t);
                         haystack.push(' ');
@@ -2779,6 +2784,110 @@ impl AudibleClient {
             "pdf_url": pdf_url,
             "companion_urls": companion_urls,
         }))
+    }
+
+    /// Request only the authorized offline asset. Never return the license or voucher.
+    pub async fn download_book(
+        &self,
+        asin: &str,
+        quality: &str,
+        output: Option<&std::path::Path>,
+    ) -> Result<Value> {
+        #[cfg(target_arch = "wasm32")]
+        if output.is_some() {
+            return Err(AudibleError::InvalidInput(
+                "Omit output_path on the hosted MCP to receive a private download link".into(),
+            ));
+        }
+        let license = self
+            .get_content_license(asin, quality, "Adrm", false)
+            .await?;
+        let content = &license["license"]["content_license"];
+        if content["status_code"] != "Granted" {
+            return Err(AudibleError::Auth(
+                "Audible did not grant this profile a download license for this book".into(),
+            ));
+        }
+        let raw = content
+            .pointer("/content_metadata/content_url/offline_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                AudibleError::InvalidInput("Audible did not provide an offline download URL".into())
+            })?;
+        let url = self.validate_asset_download_url(raw)?;
+        let mut result =
+            json!({"asin":license["asin"],"quality":license["quality"],"protected":true});
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = output {
+            let size = self.save_book(url, path).await?;
+            result["bytes_written"] = json!(size);
+            result["output_path"] = json!(path);
+            return Ok(result);
+        }
+        result["download_url"] = json!(url.as_str());
+        Ok(result)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn save_book(&self, url: Url, path: &std::path::Path) -> Result<u64> {
+        use std::io::Write;
+        const MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+        if path.try_exists()? {
+            return Err(AudibleError::InvalidInput(
+                "Download destination already exists".into(),
+            ));
+        }
+        let mut response = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(7200))
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(AudibleError::ApiStatus {
+                status: response.status().as_u16(),
+                body: "Audible audio download failed".into(),
+            });
+        }
+        let length = response.content_length();
+        if length.is_some_and(|n| n == 0 || n > MAX_BYTES)
+            || response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/") || v.contains("json") || v.contains("xml"))
+        {
+            return Err(AudibleError::InvalidInput(
+                "Unexpected audiobook response type or size".into(),
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let mut total = 0u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            total += chunk.len() as u64;
+            if total > MAX_BYTES {
+                return Err(AudibleError::InvalidInput("Audiobook exceeds 8 GiB".into()));
+            }
+            file.write_all(&chunk)?;
+        }
+        if total == 0 || length.is_some_and(|n| n != total) {
+            return Err(AudibleError::InvalidInput(
+                "Incomplete audiobook download".into(),
+            ));
+        }
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|e| e.error)?;
+        Ok(total)
     }
 
     /// Request a content download/playback license (`POST /1.0/content/{asin}/licenserequest`).

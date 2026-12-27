@@ -19,7 +19,7 @@ The client implements Audible's internal API, RSA-SHA256 ADP request signing, OA
 
 ## Features
 
-- **60 MCP Tools (with full MCP `ToolAnnotations`)** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete, cross-library annotation search (`search_annotations`), Markdown export, series listening roadmaps (`get_series_progress`), unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
+- **62 MCP Tools (with full MCP `ToolAnnotations`)** covering library browsing/management, Whispersync cross-app playback position syncing (by ms, seconds, `H:MM:SS`, or chapter + offset, with `push` / `furthest` / `pull` strategies and batch library export), FionaCDE Sidecar bookmark/note/clip read/create/delete, cross-library annotation search (`search_annotations`), Markdown export, series listening roadmaps (`get_series_progress`), unencrypted companion PDF & cover art downloads, pure-Rust local DRM-free audio playback (`.mp3`, `.m4a`, `.m4b`, `.flac`, `.wav`, `.ogg`) with automatic Whispersync pull/push, podcast episodes, content licenses, chapters, listening history, batched playback positions, listening time stats, achievement badges, catalog search, series books, bestsellers, new releases, similar books, recommendations, reviews, categories, wishlist, collections/shelves, credits, orders, membership info, OAuth token refresh, and a raw signed API escape hatch.
 - **MCP Resources, Resource Templates & Prompts**:
   - **3 Static Resources**: `audible://profiles`, `audible://library/summary`, and `audible://whispersync`.
   - **5 Dynamic Resource Templates**: `audible://book/{asin}`, `audible://book/{asin}/chapters`, `audible://book/{asin}/annotations`, `audible://book/{asin}/notes.md`, and `audible://series/{asin}/progress`.
@@ -133,7 +133,7 @@ Add to Claude Desktop, Cursor, or any MCP host:
 }
 ```
 
-Enable lazy tool loading (3 meta-tools instead of 60 full schemas):
+Enable lazy tool loading (3 meta-tools instead of 62 full schemas):
 
 ```json
 {
@@ -207,6 +207,18 @@ container run --rm -p 8000:8000 \
   -v "$HOME/.audible:/home/audible/.audible:ro" \
   audible-mcp
 ```
+
+### Browse, edit and download with MCP
+
+For hosted edits and downloads connect to `/mcp?mode=standard` or `/mcp?mode=lazy`. The default hosted Code Mode only allows reads. Use `list_profiles` to get account names.
+
+| MCP tool | Example arguments | Result |
+|---|---|---|
+| `get_library` | `{"profiles":["us","uk"],"query":"B002V5BI6O","refresh":true}` | One page per profile in `libraries`. Up to six accounts. Each counts as a read in Code Mode. Use `profile` for a single page. |
+| `edit_books` | `{"profile":"uk","action":"mark_finished","asins":["B002V5BI6O"]}` | Per-book outcomes for up to 20 distinct ASINs. Also supports `mark_unfinished`, `add_to_wishlist` and `remove_from_wishlist`. Check individual results before retrying. |
+| `download_book` | `{"profile":"uk","asin":"B002V5BI6O","quality":"High"}` | A private temporary `download_url` for the protected audio when Audible grants access. Choose High or Normal. |
+
+Keep the link private. Request a fresh link if it expires. The native MCP also accepts `output_path` to save directly on the server (8 GiB maximum, no overwrite, HTTP requires an allowed directory). The hosted MCP cannot write to your device. The audio retains Audible protection and requires compatible playback.
 
 ### Hosted Code Mode
 
@@ -299,7 +311,7 @@ Keep each deployment’s identity provider separate. Google mode rejects legacy 
 
 Tag builds publish Windows and Linux archives with SHA256SUMS.txt. The Mac jobs run independently and append both architectures with SHA256SUMS-macOS.txt when available. A manual run on a branch builds artifacts without publishing.
 
-## Available MCP Tools (60)
+## Available MCP Tools (62)
 
 Every tool includes MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) so MCP hosts can enforce read-only / confirmation policies accurately.
 
@@ -307,14 +319,14 @@ Every tool includes MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `i
 |---|---|
 | **Whispersync & Cross-App Sync** | `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions` |
 | **Local DRM-Free Audio Player** | `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status` |
-| **Library, Bookmarks & Non-DRM Assets** | `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
+| **Library, Bookmarks & Downloads** | `get_library`, `edit_books`, `download_book`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished` |
 | **Listening History & Stats** | `get_listening_history`, `get_listening_stats`, `get_badges` |
 | **Catalog, Series & Discovery** | `search_catalog`, `get_catalog_product`, `get_series_books`, `get_series_progress`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories` |
 | **Wishlist** | `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist` |
 | **Collections (Shelves)** | `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection` |
 | **Account, Auth & Raw API (Read-Only)** | `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request` |
 
-When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 60 tools above.
+When `--lazy` is enabled, `tools/list` exposes `search_tools`, `describe_tool`, and `call_tool` to discover and invoke any of the 62 tools above.
 
 ## MCP Resources, Templates & Prompts
 

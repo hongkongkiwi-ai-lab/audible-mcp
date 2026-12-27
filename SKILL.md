@@ -92,7 +92,7 @@ audible-mcp play ./book.m4b --asin B002V5BI6O --speed 1.25
 }
 ```
 
-Remove `--lazy` to expose all 60 tools directly instead of the 3 lazy discovery meta-tools (`search_tools`, `describe_tool`, `call_tool`).
+Remove `--lazy` to expose all 62 tools directly instead of the 3 lazy discovery meta-tools (`search_tools`, `describe_tool`, `call_tool`).
 
 ### Streamable HTTP
 
@@ -110,10 +110,12 @@ Deploy the WASM Worker from `cloudflare/` protected by Cloudflare Access OAuth (
 
 Hosted Cloudflare clients see `search` and `execute` by default. Search for a read signature, then pass an async JS body such as `return (await audible.list_profiles()).profiles` in `code`. Filter and project inside the sandbox. Reuse an encrypted five-minute `ref` with `previous` or page with `ref` and `cursor`. Use at most 12 reads per request. For edits reconnect with `?mode=lazy` or `?mode=standard`.
 
-60 tools (all annotated with MCP `ToolAnnotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across:
+For cross-account searches pass `profiles` to `get_library`. For edits and downloads use standard or lazy MCP. Check each `edit_books` result. Treat `download_book` URLs as private and temporary. Audio retains Audible protection.
+
+62 tools (all annotated with MCP `ToolAnnotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across:
 - **Whispersync**: `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions`
 - **Local Audio Player**: `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status`
-- **Library, Annotations & Assets**: `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`
+- **Library, Annotations & Assets**: `get_library`, `edit_books`, `download_book`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`
 - **History & Stats**: `get_listening_history`, `get_listening_stats`, `get_badges`
 - **Catalog, Series & Discovery**: `search_catalog`, `get_catalog_product`, `get_series_books`, `get_series_progress`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories`
 - **Wishlist & Collections**: `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist`, `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection`

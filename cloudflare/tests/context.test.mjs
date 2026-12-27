@@ -65,6 +65,9 @@ test("real Dynamic Worker discovery, sandbox and paging", async (t) => {
   for (const code of [
     'await fetch("https://example.com/"); return true',
     "return audible.remove_from_library({})",
+    "return audible.download_book({})",
+    "return audible.edit_books({})",
+    'for(let i=0;i<7;i++)await audible.get_library({profiles:["us","uk"]})',
     "return audible.audible_api_request({})",
     "return audible.get_activation_bytes()",
     "for(let i=0;i<13;i++)await audible.get_library({})",
