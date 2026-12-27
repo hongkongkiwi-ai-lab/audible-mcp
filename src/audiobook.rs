@@ -181,6 +181,7 @@ pub fn ffmpeg_args(
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
+        "-xerror".into(),
     ];
     match key {
         DecryptKey::Audible { key, iv } => {
@@ -246,6 +247,26 @@ pub fn ffmpeg_args(
     }
     args.push(output.as_os_str().to_os_string());
     Ok(args)
+}
+
+/// Build ffmpeg arguments that decode the first few seconds of the output.
+/// This catches wrong/mismatched decryption keys even when stream-copying.
+pub fn validate_output_args(output: &Path) -> Vec<OsString> {
+    vec![
+        "-nostdin".into(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-xerror".into(),
+        "-i".into(),
+        output.as_os_str().to_os_string(),
+        "-t".into(),
+        "10".into(),
+        "-vn".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ]
 }
 
 /// Run ffmpeg, returning a concise error with the final stderr lines on failure.

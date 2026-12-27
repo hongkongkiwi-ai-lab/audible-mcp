@@ -1,5 +1,7 @@
 use aes::Aes128;
-use audible_mcp::audiobook::{AudioFormat, DecryptKey, ffmpeg_args, validate_bitrate};
+use audible_mcp::audiobook::{
+    AudioFormat, DecryptKey, ffmpeg_args, validate_bitrate, validate_output_args,
+};
 use audible_mcp::auth::{
     AuthData, Authenticator, build_client_id, build_oauth_session, convert_auth_file,
     extract_authorization_code, load_config_file, remove_profile_from_config, resolve_auth_config,
@@ -2502,6 +2504,14 @@ fn test_audiobook_format_bitrate_and_ffmpeg_arguments() {
             .any(|w| w[0] == "-activation_bytes" && w[1] == "abcdef01")
     );
     assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "copy"));
+    let validate: Vec<String> = validate_output_args(std::path::Path::new("output.m4b"))
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(validate.contains(&"-xerror".to_string()));
+    assert!(validate.windows(2).any(|w| w[0] == "-t" && w[1] == "10"));
+    assert!(validate.windows(2).any(|w| w[0] == "-f" && w[1] == "null"));
+    assert_eq!(validate.last().map(String::as_str), Some("-"));
 }
 
 #[cfg(unix)]
@@ -2530,7 +2540,7 @@ async fn test_download_audiobook_decrypts_converts_and_keeps_secrets_private() {
     std::fs::write(
         &fake_ffmpeg,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nfor last; do :; done\nprintf 'converted audio' > \"$last\"\n",
+            "#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = \"-\" ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'converted audio' > \"$last\"\n",
             args_file.display()
         ),
     )
@@ -2701,6 +2711,55 @@ async fn test_download_audiobook_decrypts_converts_and_keeps_secrets_private() {
     );
     assert!(!bad_dest.exists());
 
+    // Format inference requires a supported extension, and explicit formats must match it
+    let txt_dest = tmp.path().join("book.txt");
+    assert!(
+        invoke(
+            "download_audiobook",
+            json!({"asin": "B100", "output_path": txt_dest}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(!txt_dest.exists());
+    let mismatch_dest = tmp.path().join("mismatch.m4b");
+    assert!(
+        invoke(
+            "download_audiobook",
+            json!({"asin": "B100", "output_path": mismatch_dest, "format": "mp3"}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(!mismatch_dest.exists());
+
+    // Directory-style paths and dangling symlinks are rejected without overwriting
+    let dir_dest = format!("{}/newdir/", tmp.path().display());
+    assert!(
+        invoke(
+            "download_audiobook",
+            json!({"asin": "B100", "output_path": dir_dest, "format": "mp3"}),
+        )
+        .await
+        .is_err()
+    );
+    let link_dest = tmp.path().join("dangling.mp3");
+    std::os::unix::fs::symlink(tmp.path().join("missing-target"), &link_dest).unwrap();
+    assert!(
+        invoke(
+            "download_audiobook",
+            json!({"asin": "B100", "output_path": link_dest}),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        std::fs::symlink_metadata(&link_dest)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
     // Legacy AAX path uses activation bytes and stream-copy into M4B
     let dest_m4b = tmp.path().join("legacy.m4b");
     let res = invoke(
@@ -2727,6 +2786,74 @@ async fn test_download_audiobook_decrypts_converts_and_keeps_secrets_private() {
             .any(|w| w[0] == "-i" && w[1].ends_with("input.aax"))
     );
     assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "copy"));
+
+    // Auto mode falls back to MPEG when an ADRM voucher is malformed
+    let digest = Sha256::digest(b"A2CZJGKL2JJUMSERIAL1234567890amzn1.account.TESTCUSTB300");
+    let mut vbuf = br#"{"iv":"ffeeddccbbaa99887766554433221100"}"#.to_vec();
+    let rem = vbuf.len() % 16;
+    if rem != 0 {
+        vbuf.resize(vbuf.len() + (16 - rem), 0);
+    }
+    let vlen = vbuf.len();
+    cbc::Encryptor::<Aes128>::new_from_slices(&digest[..16], &digest[16..32])
+        .unwrap()
+        .encrypt_padded_mut::<NoPadding>(&mut vbuf, vlen)
+        .unwrap();
+    let malformed_voucher_b64 = B64.encode(&vbuf);
+    let mock_uri = mock_server.uri();
+    Mock::given(method("POST"))
+        .and(path("/1.0/content/B300/licenserequest"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains(r#""drm_type":"Adrm""#) {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "content_license": {
+                        "asin": "B300",
+                        "status_code": "Granted",
+                        "license_response": malformed_voucher_b64,
+                        "content_metadata": {}
+                    }
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "content_license": {
+                        "asin": "B300",
+                        "status_code": "Granted",
+                        "content_metadata": {
+                            "content_url": {"offline_url": format!("{mock_uri}/audio-B300")},
+                            "content_reference": {"content_size_in_bytes": 14}
+                        }
+                    }
+                }))
+            }
+        })
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/audio-B300"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"encrypted data".to_vec()))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    let dest_auto = tmp.path().join("auto.flac");
+    let res = invoke(
+        "download_audiobook",
+        json!({"asin": "B300", "output_path": dest_auto}),
+    )
+    .await
+    .unwrap();
+    let out: Value = serde_json::from_str(&res.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(out["drm_type"], "Mpeg");
+    assert_eq!(out["format"], "flac");
+    assert_eq!(std::fs::read(&dest_auto).unwrap(), b"converted audio");
+    let ffmpeg_args = std::fs::read_to_string(&args_file).unwrap();
+    let args: Vec<&str> = ffmpeg_args.lines().collect();
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-activation_bytes" && w[1] == "abcdef01")
+    );
+    assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "flac"));
+    assert!(!args.contains(&"-audible_key"));
 
     mcp.cancel().await.expect("cancel");
     server_handle.abort();

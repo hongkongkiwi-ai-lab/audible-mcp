@@ -315,7 +315,7 @@ enum Commands {
         /// Destination file path on disk (never overwritten).
         #[arg(short, long)]
         output: PathBuf,
-        /// Output format: mp3 (default), m4b, m4a, flac, wav, ogg, opus. Inferred from output extension when omitted.
+        /// Output format: mp3, m4b, m4a, flac, wav, ogg, opus. Inferred from output extension when omitted; required if it has no supported extension.
         #[arg(long)]
         format: Option<String>,
         /// Lossy audio bitrate such as '128k' or '192k' (defaults: 128k MP3/OGG, 96k OPUS).

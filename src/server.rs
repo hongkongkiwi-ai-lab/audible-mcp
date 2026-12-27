@@ -277,7 +277,7 @@ pub struct DownloadAudiobookParams {
     pub asin: String,
     /// Destination file path on disk (native MCP only; existing files are never overwritten).
     pub output_path: String,
-    /// Output format: mp3 (default), m4b, m4a, flac, wav, ogg, or opus. Inferred from output_path when omitted.
+    /// Output format: mp3, m4b, m4a, flac, wav, ogg, or opus. Inferred from output_path when omitted; required if output_path has no supported extension.
     pub format: Option<String>,
     /// Lossy audio bitrate such as '128k' or '192k' (defaults: 128k MP3/OGG, 96k OPUS). Omit for m4b/m4a copy and lossless formats.
     pub bitrate: Option<String>,
@@ -857,6 +857,32 @@ impl AudibleMcpServer {
             .map_err(|msg| McpError::invalid_params(msg, None))
     }
 
+    fn exposed_tools(&self) -> Vec<Tool> {
+        let tools = self.tool_router.list_all();
+        #[cfg(target_arch = "wasm32")]
+        {
+            tools
+                .into_iter()
+                .filter(|tool| tool.name.as_ref() != "download_audiobook")
+                .collect()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            tools
+        }
+    }
+
+    fn tool_available(&self, name: &str) -> bool {
+        if self.tool_router.get(name).is_none() {
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if name == "download_audiobook" {
+            return false;
+        }
+        true
+    }
+
     fn lazy_meta_tools() -> Vec<Tool> {
         let search_schema = schema_for_input::<SearchToolsParams>().expect("valid schema");
         let describe_schema = schema_for_input::<DescribeToolParams>().expect("valid schema");
@@ -1267,6 +1293,15 @@ impl AudibleMcpServer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if p.output_path.is_empty()
+                || p.output_path.ends_with('/')
+                || p.output_path.ends_with('\\')
+            {
+                return Err(McpError::invalid_params(
+                    "output_path must be a file path, not a directory",
+                    None,
+                ));
+            }
             let output = self.resolve_mcp_path(&p.output_path, false)?;
             let client = self.resolve_client(p.profile.as_deref())?;
             json_result(
@@ -2675,8 +2710,7 @@ impl ServerHandler for AudibleMcpServer {
             Ok(ListToolsResult::with_all_items(Self::lazy_meta_tools()))
         } else {
             Ok(ListToolsResult::with_all_items(
-                self.tool_router
-                    .list_all()
+                self.exposed_tools()
                     .into_iter()
                     .map(describe_catalog)
                     .collect(),
@@ -2690,6 +2724,9 @@ impl ServerHandler for AudibleMcpServer {
         {
             return Some(meta);
         }
+        if !self.tool_available(name) {
+            return None;
+        }
         self.tool_router.get(name).cloned().map(describe_catalog)
     }
 
@@ -2698,6 +2735,17 @@ impl ServerHandler for AudibleMcpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let is_lazy_meta = self.lazy
+            && matches!(
+                request.name.as_ref(),
+                "search_tools" | "describe_tool" | "call_tool"
+            );
+        if !is_lazy_meta && !self.tool_available(request.name.as_ref()) {
+            return Err(McpError::invalid_params(
+                format!("Unknown Audible tool: '{}'", request.name),
+                None,
+            ));
+        }
         if self.lazy {
             match request.name.as_ref() {
                 "search_tools" => {
@@ -2717,7 +2765,7 @@ impl ServerHandler for AudibleMcpServer {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let all_tools = self.tool_router.list_all();
+                    let all_tools = self.exposed_tools();
                     let mut scored_matches: Vec<(u8, Value)> = all_tools
                         .iter()
                         .filter_map(|t| {
@@ -2768,6 +2816,12 @@ impl ServerHandler for AudibleMcpServer {
                         request.arguments.unwrap_or_default(),
                     ))
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
+                    if !self.tool_available(&params.name) {
+                        return Err(McpError::invalid_params(
+                            format!("Unknown Audible tool: '{}'", params.name),
+                            None,
+                        ));
+                    }
                     let tool = self.tool_router.get(&params.name).ok_or_else(|| {
                         McpError::invalid_params(
                             format!("Unknown Audible tool: '{}'", params.name),
@@ -2791,7 +2845,13 @@ impl ServerHandler for AudibleMcpServer {
                         request.arguments.unwrap_or_default(),
                     ))
                     .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-                    let mut inner = CallToolRequestParams::new(params.name);
+                    let mut inner = CallToolRequestParams::new(params.name.clone());
+                    if !self.tool_available(&params.name) {
+                        return Err(McpError::invalid_params(
+                            format!("Unknown Audible tool: '{}'", params.name),
+                            None,
+                        ));
+                    }
                     if let Some(args) = params.arguments {
                         inner = inner.with_arguments(args);
                     }

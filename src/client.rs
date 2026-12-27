@@ -12,6 +12,7 @@ use url::Url;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::audiobook::{
     AudioFormat, DecryptKey, ffmpeg_args, ffmpeg_program, run_ffmpeg, validate_bitrate,
+    validate_output_args,
 };
 use crate::auth::{Authenticator, ResolvedAuthConfig, load_authenticator};
 use crate::crypto::{decrypt_adrm_voucher, extract_activation_bytes, sign_request};
@@ -62,6 +63,31 @@ pub fn validate_path_segment<'a>(value: &'a str, field_name: &str) -> Result<&'a
         )));
     }
     Ok(trimmed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn path_entry_exists(path: &std::path::Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn adrm_key_from_license(license: &Value) -> Result<Option<DecryptKey>> {
+    let Some(voucher) = license.get("decrypted_voucher") else {
+        return Ok(None);
+    };
+    let key = voucher
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AudibleError::Auth("ADRM voucher is missing its key".into()))?;
+    let iv = voucher
+        .get("iv")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AudibleError::Auth("ADRM voucher is missing its IV".into()))?;
+    Ok(Some(DecryptKey::audible(key, iv)?))
 }
 
 fn percent_decode_lossy(input: &str) -> String {
@@ -2857,9 +2883,32 @@ impl AudibleClient {
         output: &std::path::Path,
     ) -> Result<Value> {
         let asin = validate_path_segment(asin, "asin")?;
+        let raw_output = output.as_os_str().to_string_lossy();
+        if raw_output.is_empty() || raw_output.ends_with('/') || raw_output.ends_with('\\') {
+            return Err(AudibleError::InvalidInput(
+                "output_path must be a file path, not a directory".into(),
+            ));
+        }
         let format = match format {
-            Some(raw) => AudioFormat::parse(raw)?,
-            None => AudioFormat::from_output_path(output).unwrap_or(AudioFormat::Mp3),
+            Some(raw) => {
+                let parsed = AudioFormat::parse(raw)?;
+                if let Some(ext) = output.extension() {
+                    let ext = ext.to_string_lossy();
+                    if !ext.eq_ignore_ascii_case(parsed.as_str()) {
+                        return Err(AudibleError::InvalidInput(format!(
+                            "format '{}' does not match output_path extension '.{ext}'",
+                            parsed.as_str()
+                        )));
+                    }
+                }
+                parsed
+            }
+            None => AudioFormat::from_output_path(output).ok_or_else(|| {
+                AudibleError::InvalidInput(
+                    "Could not infer output format from output_path extension; pass format (mp3, m4b, m4a, flac, wav, ogg, opus) or use a supported extension"
+                        .into(),
+                )
+            })?,
         };
         let bitrate = validate_bitrate(format, bitrate)?;
         if output.file_name().is_none() {
@@ -2867,7 +2916,7 @@ impl AudibleClient {
                 "output_path must include a file name".into(),
             ));
         }
-        if output.try_exists()? {
+        if path_entry_exists(output)? {
             return Err(AudibleError::InvalidInput(
                 "Output file already exists".into(),
             ));
@@ -2917,18 +2966,23 @@ impl AudibleClient {
             format,
             bitrate.as_deref(),
         )?;
-        run_ffmpeg(&ffmpeg_program(), &args).await?;
+        let ffmpeg = ffmpeg_program();
+        run_ffmpeg(&ffmpeg, &args).await?;
+        run_ffmpeg(&ffmpeg, &validate_output_args(&temp_output)).await?;
 
         let meta = std::fs::metadata(&temp_output)?;
         if !meta.is_file() || meta.len() == 0 {
             return Err(AudibleError::Tool("ffmpeg produced no output".into()));
         }
-        if output.try_exists()? {
-            return Err(AudibleError::InvalidInput(
-                "Output file already exists".into(),
-            ));
+        match std::fs::hard_link(&temp_output, output) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(AudibleError::InvalidInput(
+                    "Output file already exists".into(),
+                ));
+            }
+            Err(err) => return Err(AudibleError::Io(err)),
         }
-        std::fs::rename(&temp_output, output)?;
 
         Ok(json!({
             "asin": asin,
@@ -2976,37 +3030,39 @@ impl AudibleClient {
         };
 
         if requested != "Mpeg" {
-            let license = self
-                .get_content_license(asin, quality, "Adrm", true)
-                .await?;
-            let granted = license
-                .pointer("/license/content_license/status_code")
-                .and_then(Value::as_str)
-                == Some("Granted");
-            if granted {
-                if let Some(voucher) = license.get("decrypted_voucher") {
-                    let key = voucher.get("key").and_then(Value::as_str).ok_or_else(|| {
-                        AudibleError::Auth("ADRM voucher is missing its key".into())
-                    })?;
-                    let iv = voucher.get("iv").and_then(Value::as_str).ok_or_else(|| {
-                        AudibleError::Auth("ADRM voucher is missing its IV".into())
-                    })?;
-                    let decrypt_key = DecryptKey::audible(key, iv)?;
-                    return Ok(("Adrm".into(), license, decrypt_key));
-                }
-                if requested == "Adrm" {
-                    let detail = license
-                        .get("voucher_decrypt_error")
+            match self.get_content_license(asin, quality, "Adrm", true).await {
+                Ok(license) => {
+                    let granted = license
+                        .pointer("/license/content_license/status_code")
                         .and_then(Value::as_str)
-                        .unwrap_or("Audible did not return a usable ADRM voucher");
-                    return Err(AudibleError::Auth(format!(
-                        "Could not decrypt ADRM audio voucher: {detail}"
-                    )));
+                        == Some("Granted");
+                    if granted {
+                        match adrm_key_from_license(&license) {
+                            Ok(Some(decrypt_key)) => {
+                                return Ok(("Adrm".into(), license, decrypt_key));
+                            }
+                            Ok(None) if requested == "Adrm" => {
+                                let detail = license
+                                    .get("voucher_decrypt_error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Audible did not return a usable ADRM voucher");
+                                return Err(AudibleError::Auth(format!(
+                                    "Could not decrypt ADRM audio voucher: {detail}"
+                                )));
+                            }
+                            Ok(None) => {}
+                            Err(err) if requested == "Adrm" => return Err(err),
+                            Err(_) => {}
+                        }
+                    } else if requested == "Adrm" {
+                        return Err(AudibleError::Auth(
+                            "Audible did not grant this profile a download license for this book"
+                                .into(),
+                        ));
+                    }
                 }
-            } else if requested == "Adrm" {
-                return Err(AudibleError::Auth(
-                    "Audible did not grant this profile a download license for this book".into(),
-                ));
+                Err(err) if requested == "Adrm" => return Err(err),
+                Err(_) => {}
             }
         }
 
