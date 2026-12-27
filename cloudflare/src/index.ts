@@ -17,6 +17,8 @@ function ensureWasm(): void {
   }
 }
 
+const MAX_MCP_BODY_BYTES = 1024 * 1024;
+
 const mcpApiHandler = {
   async fetch(request: Request, rawEnv: unknown): Promise<Response> {
     const env = rawEnv as Env;
@@ -39,12 +41,42 @@ const mcpApiHandler = {
       });
     }
 
-    ensureWasm();
+    const declaredLength = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_MCP_BODY_BYTES) {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: `Request body exceeds maximum size (${MAX_MCP_BODY_BYTES} bytes)`,
+          },
+        },
+        { status: 413 },
+      );
+    }
 
     const body = await request.text();
+    if (new TextEncoder().encode(body).byteLength > MAX_MCP_BODY_BYTES) {
+      return Response.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: `Request body exceeds maximum size (${MAX_MCP_BODY_BYTES} bytes)`,
+          },
+        },
+        { status: 413 },
+      );
+    }
+
+    ensureWasm();
+
     const lazy =
       env.AUDIBLE_MCP_LAZY === "1" ||
-      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "true";
+      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "true" ||
+      env.AUDIBLE_MCP_LAZY?.toLowerCase() === "yes";
 
     try {
       const responseJson = await handle_mcp_request(
@@ -63,21 +95,24 @@ const mcpApiHandler = {
         status: 200,
         headers: {
           "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
           "X-Audible-MCP-Version": server_version(),
         },
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const isParseOrInvalid = message.startsWith("Invalid JSON-RPC");
       return Response.json(
         {
           jsonrpc: "2.0",
           id: null,
           error: {
-            code: -32603,
+            code: isParseOrInvalid ? -32700 : -32603,
             message,
           },
         },
-        { status: 400 },
+        { status: isParseOrInvalid ? 400 : 500 },
       );
     }
   },

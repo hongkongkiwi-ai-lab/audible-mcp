@@ -25,9 +25,12 @@ pub const LOCALE_TEMPLATES: &[(&str, &str, &str)] = &[
 
 impl Locale {
     pub fn from_country_code(code: &str) -> Result<Self> {
-        let lower = code.trim().to_ascii_lowercase();
+        let lower = match code.trim().to_ascii_lowercase().as_str() {
+            "gb" | "uk" => "uk".to_string(),
+            other => other.to_string(),
+        };
         for &(cc, domain, mp) in LOCALE_TEMPLATES {
-            if cc == lower {
+            if cc == lower || domain == lower {
                 return Ok(Self {
                     country_code: cc.to_string(),
                     domain: domain.to_string(),
@@ -35,13 +38,30 @@ impl Locale {
                 });
             }
         }
+        if let Ok(by_domain) = Self::from_domain(code) {
+            return Ok(by_domain);
+        }
         Err(AudibleError::Locale(format!(
-            "Unknown country code '{code}'. Supported: us, uk, de, fr, ca, it, au, in, jp, es, br"
+            "Unknown country code '{code}'. Supported: us, uk (or gb), de, fr, ca, it, au, in, jp, es, br"
         )))
     }
 
     pub fn from_domain(domain: &str) -> Result<Self> {
-        let lower = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+        let mut lower = domain.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("https://") {
+            lower = rest.to_string();
+        } else if let Some(rest) = lower.strip_prefix("http://") {
+            lower = rest.to_string();
+        }
+        if let Some((host, _)) = lower.split_once('/') {
+            lower = host.to_string();
+        }
+        for prefix in ["www.", "api.", "audible.", "amazon."] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                lower = rest.to_string();
+            }
+        }
+        let lower = lower.trim_start_matches('.');
         for &(cc, dom, mp) in LOCALE_TEMPLATES {
             if dom == lower {
                 return Ok(Self {

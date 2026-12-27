@@ -381,3 +381,13 @@ pub fn decrypt_adrm_voucher(
         "Failed to parse decrypted ADRM voucher JSON (check device_type, device_serial_number, customer_id, and asin)".into(),
     ))
 }
+
+/// Compare two byte slices in constant time without leaking slice content via early exit.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = if a.len() == b.len() { 0u8 } else { 1u8 };
+    for (idx, &x) in a.iter().enumerate() {
+        let y = b.get(idx).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}

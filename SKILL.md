@@ -54,18 +54,20 @@ Global flags on any command: `--proxy <URL>`, `--no-proxy <LIST>`.
 # Auth & profile management
 audible-mcp auth --locale us --profile default
 audible-mcp doctor --verify-api
-audible-mcp encrypt --input ~/.audible/default.json --format json
-audible-mcp decrypt --input ~/.audible/default.json
+audible-mcp encrypt ~/.audible/default.json --format json
+audible-mcp decrypt ~/.audible/default.json
 audible-mcp logout --profile default --purge   # alias for deregister
 
-# Whispersync positions
+# Whispersync positions & series progress
 audible-mcp sync B002V5BI6O
 audible-mcp sync B002V5BI6O --hms 1:23:45 --strategy furthest
 audible-mcp sync B002V5BI6O --chapter 4 --chapter-offset-hms 05:30
 audible-mcp sync --all --status in_progress --limit 100
+audible-mcp series B005NAU0G0
 
 # Bookmarks, notes, clips & non-DRM assets
 audible-mcp export-notes B002V5BI6O -o notes.md
+audible-mcp search-notes "habit" --status started
 audible-mcp bookmark-add B002V5BI6O --hms 12:34 --kind note --text "Key passage"
 audible-mcp bookmark-delete B002V5BI6O --hms 12:34 --kind note
 audible-mcp download-pdf B002V5BI6O -o guide.pdf
@@ -90,7 +92,7 @@ audible-mcp play ./book.m4b --asin B002V5BI6O --speed 1.25
 }
 ```
 
-Remove `--lazy` to expose all 58 tools directly instead of the 3 lazy discovery meta-tools (`search_tools`, `describe_tool`, `call_tool`).
+Remove `--lazy` to expose all 60 tools directly instead of the 3 lazy discovery meta-tools (`search_tools`, `describe_tool`, `call_tool`).
 
 ### Streamable HTTP
 
@@ -104,18 +106,22 @@ MCP_API_KEY=my-secret-token audible-mcp serve --transport http --host 127.0.0.1 
 
 Deploy the WASM Worker from `cloudflare/` protected by Cloudflare Access OAuth (`npm install && npm run build:wasm && npm run deploy` after setting `AUDIBLE_AUTH_JSON` and Access secrets via `wrangler secret put`).
 
-### MCP Tools & Resources
+### MCP Tools, Resources & Prompts
 
-58 tools across:
+60 tools (all annotated with MCP `ToolAnnotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across:
 - **Whispersync**: `get_whispersync_position`, `sync_whispersync_position`, `get_all_whispersync_positions`, `update_last_position`, `get_last_positions`
 - **Local Audio Player**: `player_play`, `player_pause`, `player_resume`, `player_stop`, `player_seek`, `player_set_speed`, `player_set_volume`, `player_status`
-- **Library, Annotations & Assets**: `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`
+- **Library, Annotations & Assets**: `get_library`, `remove_from_library`, `get_book_details`, `get_book_chapters`, `get_book_annotations`, `search_annotations`, `create_book_annotation`, `delete_book_annotation`, `export_annotations_markdown`, `get_podcast_episodes`, `get_companion_pdf`, `download_companion_pdf`, `download_cover`, `get_content_license`, `get_activation_bytes`, `mark_book_finished`
 - **History & Stats**: `get_listening_history`, `get_listening_stats`, `get_badges`
-- **Catalog & Discovery**: `search_catalog`, `get_catalog_product`, `get_series_books`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories`
+- **Catalog, Series & Discovery**: `search_catalog`, `get_catalog_product`, `get_series_books`, `get_series_progress`, `get_bestsellers`, `get_new_releases`, `get_similar_books`, `get_recommendations`, `get_product_reviews`, `get_categories`
 - **Wishlist & Collections**: `get_wishlist`, `add_to_wishlist`, `remove_from_wishlist`, `list_collections`, `get_collection_items`, `create_collection`, `update_collection`, `delete_collection`, `add_to_collection`, `remove_from_collection`
 - **Account & Read-Only Raw API**: `list_profiles`, `get_account_info`, `get_credits`, `get_orders`, `get_membership_info`, `get_user_profile`, `refresh_auth_tokens`, `audible_api_request`
 
-Resources: `audible://profiles`, `audible://library/summary`, `audible://whispersync`.
+Static resources: `audible://profiles`, `audible://library/summary`, `audible://whispersync`.
+
+Resource templates: `audible://book/{asin}`, `audible://book/{asin}/chapters`, `audible://book/{asin}/annotations`, `audible://book/{asin}/notes.md`, `audible://series/{asin}/progress`.
+
+Prompts: `continue_listening`, `study_notes`, `series_roadmap`, `next_listen`.
 
 ## Cautions
 

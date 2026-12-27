@@ -18,6 +18,135 @@ pub const CATALOG_RESPONSE_GROUPS: &str = "contributors,media,price,product_attr
 pub const WISHLIST_RESPONSE_GROUPS: &str = "contributors,media,price,product_attrs,product_desc,product_extended_attrs,product_plan_details,product_plans,rating,sample,sku,series,reviews,review_attrs,categories,category_ladders";
 pub const SIDECAR_URL: &str = "https://cde-ta-g7g.amazon.com/FionaCDEServiceEngine/sidecar";
 
+/// Maximum allowed size (100 MiB) for companion PDF and cover image downloads.
+pub const MAX_ASSET_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Default TTL (30 seconds) for in-memory library list cache entries.
+const LIBRARY_CACHE_TTL_MS: i64 = 30_000;
+
+/// Maximum number of paginated pages fetched in a single library/wishlist listing.
+const MAX_PAGINATION_PAGES: usize = 50;
+
+/// Maximum automatic retries for transient `GET` errors (HTTP 429/502/503/504 or timeout).
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_GET_RETRIES: u32 = 2;
+
+/// Validate an identifier used as a single URL path segment (such as an ASIN or collection ID)
+/// to prevent path traversal, query injection, or host manipulation.
+pub fn validate_path_segment<'a>(value: &'a str, field_name: &str) -> Result<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(AudibleError::InvalidInput(format!(
+            "{field_name} cannot be empty"
+        )));
+    }
+    if trimmed.len() > 128 {
+        return Err(AudibleError::InvalidInput(format!(
+            "{field_name} exceeds maximum length (128 characters)"
+        )));
+    }
+    if trimmed == "."
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| {
+            matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@')
+                || b.is_ascii_whitespace()
+                || b.is_ascii_control()
+        })
+    {
+        return Err(AudibleError::InvalidInput(format!(
+            "Invalid {field_name} '{trimmed}': path separators, traversal sequences, query markers, and control characters are not allowed"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Validate a relative API path supplied to `raw_api_request` so signed `x-adp-token` headers
+/// can never be exfiltrated to arbitrary external hosts or traverse outside the API root.
+pub fn validate_raw_api_path(path: &str) -> Result<&str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(AudibleError::InvalidInput(
+            "API path cannot be empty".into(),
+        ));
+    }
+    if trimmed.contains("://") || trimmed.starts_with("//") {
+        return Err(AudibleError::InvalidInput(
+            "Absolute or scheme-relative URLs are not permitted in raw API paths".into(),
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| matches!(b, b'\\' | b'@' | b'#') || b.is_ascii_control())
+    {
+        return Err(AudibleError::InvalidInput(
+            "Raw API path contains disallowed control, fragment, userinfo, or backslash characters"
+                .into(),
+        ));
+    }
+    let decoded = percent_decode_lossy(trimmed);
+    let path_only = decoded.split('?').next().unwrap_or("");
+    if path_only.contains('\\')
+        || path_only.contains("://")
+        || path_only.starts_with("//")
+        || path_only.split('/').any(|seg| seg == ".." || seg == ".")
+    {
+        return Err(AudibleError::InvalidInput(
+            "Path traversal segments ('.' or '..') are not permitted in raw API paths".into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn is_disallowed_download_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_download_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub fn ms_to_hms(ms: Option<i64>) -> Option<String> {
     let ms = ms?;
     let total_sec = (ms.max(0)) / 1000;
@@ -351,14 +480,14 @@ pub fn is_purchasing_api_request(method: &str, path: &str) -> bool {
     if m == "GET" || m == "HEAD" || m == "OPTIONS" {
         return false;
     }
-    let clean = path
-        .trim()
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('/')
-        .to_ascii_lowercase();
-    if m == "POST" && clean.ends_with("library/item") {
+    let decoded = percent_decode_lossy(path.trim()).replace('\\', "/");
+    let raw_path = decoded.split('?').next().unwrap_or("");
+    let normalized_segments: Vec<&str> = raw_path
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let clean = normalized_segments.join("/").to_ascii_lowercase();
+    if m == "POST" && (clean == "library/item" || clean.ends_with("/library/item")) {
         return true;
     }
     const BLOCKED_KEYWORDS: &[&str] = &[
@@ -383,6 +512,12 @@ pub fn is_purchasing_api_request(method: &str, path: &str) -> bool {
     BLOCKED_KEYWORDS.iter().any(|kw| clean.contains(kw))
 }
 
+#[derive(Debug, Clone)]
+struct LibraryCacheEntry {
+    fetched_at_ms: i64,
+    items: Arc<Vec<Value>>,
+}
+
 /// Pure-Rust async Audible API client with automatic ADP RSA-SHA256 request signing.
 #[derive(Debug, Clone)]
 pub struct AudibleClient {
@@ -395,6 +530,7 @@ pub struct AudibleClient {
     auth_base_url: Option<String>,
     website_base_url: Option<String>,
     purchasing_enabled: bool,
+    library_cache: Arc<RwLock<HashMap<String, LibraryCacheEntry>>>,
 }
 
 impl AudibleClient {
@@ -422,7 +558,172 @@ impl AudibleClient {
             auth_base_url: None,
             website_base_url: None,
             purchasing_enabled: false,
+            library_cache: Arc::new(RwLock::new(HashMap::new())),
         })
+    }
+
+    /// Clear all cached library snapshots on this client.
+    pub async fn clear_cache(&self) {
+        self.library_cache.write().await.clear();
+    }
+
+    /// Validate an asset download URL returned by Audible metadata so tampered or injected URLs
+    /// cannot trigger SSRF against private/loopback/metadata endpoints or non-HTTPS schemes.
+    pub fn validate_asset_download_url(&self, raw_url: &str) -> Result<Url> {
+        let parsed = Url::parse(raw_url.trim())?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(AudibleError::InvalidInput(
+                "Asset download URL must not contain embedded credentials".into(),
+            ));
+        }
+
+        // Allow exact origin match with configured api_base_url (used by local wiremock test servers).
+        if let Ok(base) = Url::parse(&self.api_base_url)
+            && base.origin().is_tuple()
+            && parsed.origin() == base.origin()
+        {
+            return Ok(parsed);
+        }
+
+        if parsed.scheme() != "https" {
+            return Err(AudibleError::InvalidInput(format!(
+                "Refusing non-HTTPS asset download URL scheme '{}'",
+                parsed.scheme()
+            )));
+        }
+
+        let host = parsed.host().ok_or_else(|| {
+            AudibleError::InvalidInput("Asset download URL is missing a host".into())
+        })?;
+        match host {
+            url::Host::Ipv4(v4) => {
+                if is_disallowed_download_ip(std::net::IpAddr::V4(v4)) {
+                    return Err(AudibleError::InvalidInput(
+                        "Refusing asset download from private, loopback, or reserved IPv4 address"
+                            .into(),
+                    ));
+                }
+            }
+            url::Host::Ipv6(v6) => {
+                if is_disallowed_download_ip(std::net::IpAddr::V6(v6)) {
+                    return Err(AudibleError::InvalidInput(
+                        "Refusing asset download from private, loopback, or reserved IPv6 address"
+                            .into(),
+                    ));
+                }
+            }
+            url::Host::Domain(domain) => {
+                let d = domain.trim_end_matches('.').to_ascii_lowercase();
+                if d.is_empty()
+                    || d == "localhost"
+                    || d.ends_with(".localhost")
+                    || d.ends_with(".local")
+                    || d.ends_with(".internal")
+                {
+                    return Err(AudibleError::InvalidInput(format!(
+                        "Refusing asset download from local/internal host '{domain}'"
+                    )));
+                }
+                if let Ok(ip) = d.parse::<std::net::IpAddr>()
+                    && is_disallowed_download_ip(ip)
+                {
+                    return Err(AudibleError::InvalidInput(
+                        "Refusing asset download from private or loopback IP host".into(),
+                    ));
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    async fn download_asset_to_path(
+        &self,
+        raw_url: &str,
+        output_path: &std::path::Path,
+    ) -> Result<(usize, Option<String>)> {
+        let validated_url = self.validate_asset_download_url(raw_url)?;
+        #[allow(unused_mut)]
+        let mut resp = self.http.get(validated_url).send().await?;
+        let _ = self.validate_asset_download_url(resp.url().as_str())?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AudibleError::ApiStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        if let Some(len) = resp.content_length()
+            && len > MAX_ASSET_DOWNLOAD_BYTES
+        {
+            return Err(AudibleError::InvalidInput(format!(
+                "Asset download size ({len} bytes) exceeds maximum allowed ({MAX_ASSET_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use rand::RngCore;
+            use std::io::Write;
+            let parent = output_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let stem = output_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("asset");
+            let nonce = rand::thread_rng().next_u64();
+            let tmp_path = parent.join(format!(".{stem}.{nonce:016x}.tmp"));
+            let mut total_bytes: u64 = 0;
+            let write_res = async {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
+                while let Some(chunk) = resp.chunk().await? {
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if total_bytes > MAX_ASSET_DOWNLOAD_BYTES {
+                        return Err(AudibleError::InvalidInput(format!(
+                            "Asset download exceeded maximum allowed size ({MAX_ASSET_DOWNLOAD_BYTES} bytes)"
+                        )));
+                    }
+                    file.write_all(&chunk)?;
+                }
+                file.sync_all()?;
+                drop(file);
+                std::fs::rename(&tmp_path, output_path)?;
+                Ok::<usize, AudibleError>(total_bytes as usize)
+            }
+            .await;
+            if write_res.is_err() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            Ok((write_res?, content_type))
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let bytes = resp.bytes().await?;
+            if (bytes.len() as u64) > MAX_ASSET_DOWNLOAD_BYTES {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Asset download exceeded maximum allowed size ({MAX_ASSET_DOWNLOAD_BYTES} bytes)"
+                )));
+            }
+            std::fs::write(output_path, &bytes)?;
+            Ok((bytes.len(), content_type))
+        }
     }
 
     /// Explicitly opt in or out of purchasing / credit-redemption / billing API mutations.
@@ -484,6 +785,11 @@ impl AudibleClient {
     }
 
     /// Execute an ADP-signed HTTP request against the Audible API.
+    ///
+    /// Idempotent `GET` requests automatically retry transient `429`, `502`, `503`, and `504`
+    /// responses (as well as connection/timeout errors on native targets) with fresh ADP
+    /// timestamps and bounded exponential backoff.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::never_loop))]
     pub async fn signed_request(
         &self,
         method: Method,
@@ -502,59 +808,107 @@ impl AudibleClient {
             None => String::new(),
         };
 
-        let sig = {
-            let auth = self.auth.read().await;
-            sign_request(
-                method.as_str(),
-                &path_and_query,
-                &body_str,
-                &auth.data.adp_token,
-                &auth.private_key,
-            )?
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_retries = if method == Method::GET {
+            MAX_GET_RETRIES
+        } else {
+            0
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut attempt = 0u32;
+        loop {
+            let sig = {
+                let auth = self.auth.read().await;
+                sign_request(
+                    method.as_str(),
+                    &path_and_query,
+                    &body_str,
+                    &auth.data.adp_token,
+                    &auth.private_key,
+                )?
+            };
 
-        let mut req = self
-            .http
-            .request(method, url)
-            .header("Accept", "application/json")
-            .header("Accept-Charset", "utf-8")
-            .header("Content-Type", "application/json")
-            .header("x-adp-token", &sig.x_adp_token)
-            .header("x-adp-alg", &sig.x_adp_alg)
-            .header("x-adp-signature", &sig.x_adp_signature);
+            let mut req = self
+                .http
+                .request(method.clone(), url.clone())
+                .header("Accept", "application/json")
+                .header("Accept-Charset", "utf-8")
+                .header("x-adp-token", &sig.x_adp_token)
+                .header("x-adp-alg", &sig.x_adp_alg)
+                .header("x-adp-signature", &sig.x_adp_signature);
 
-        for (k, v) in extra_headers {
-            req = req.header(*k, *v);
-        }
-        if !body_str.is_empty() {
-            req = req.body(body_str);
-        }
+            if !body_str.is_empty() {
+                req = req.header("Content-Type", "application/json");
+            }
+            for (k, v) in extra_headers {
+                req = req.header(*k, *v);
+            }
+            if !body_str.is_empty() {
+                req = req.body(body_str.clone());
+            }
 
-        let resp = req.send().await?;
-        let status = resp.status();
-        let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(AudibleError::ApiStatus {
-                status: status.as_u16(),
-                body: text,
-            });
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                #[cfg(not(target_arch = "wasm32"))]
+                Err(err) if attempt < max_retries && (err.is_timeout() || err.is_connect()) => {
+                    let delay_ms = 150u64 * (1u64 << attempt);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            };
+
+            let status = resp.status();
+            #[cfg(not(target_arch = "wasm32"))]
+            if attempt < max_retries && matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+                let retry_after_ms = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .map(|secs| (secs * 1000).min(2_000));
+                let delay_ms = retry_after_ms.unwrap_or(150u64 * (1u64 << attempt));
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                attempt += 1;
+                continue;
+            }
+
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(AudibleError::ApiStatus {
+                    status: status.as_u16(),
+                    body: text,
+                });
+            }
+            if text.trim().is_empty() {
+                return Ok(json!({}));
+            }
+            return Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)));
         }
-        if text.trim().is_empty() {
-            return Ok(json!({}));
-        }
-        Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
     // ------------------------------------------------------------------
     // Library & Books
     // ------------------------------------------------------------------
 
-    async fn fetch_all_library_items(&self, sort_by: &str) -> Result<Vec<Value>> {
+    async fn fetch_all_library_items(&self, sort_by: &str) -> Result<Arc<Vec<Value>>> {
+        let now_ms = Utc::now().timestamp_millis();
+        {
+            let cache = self.library_cache.read().await;
+            if let Some(entry) = cache.get(sort_by)
+                && now_ms.saturating_sub(entry.fetched_at_ms) < LIBRARY_CACHE_TTL_MS
+            {
+                return Ok(Arc::clone(&entry.items));
+            }
+        }
+
         let mut all_items = Vec::new();
+        let mut seen_asins = HashSet::new();
         let mut page = 1usize;
         let num_results = 1000usize;
 
-        loop {
+        while page <= MAX_PAGINATION_PAGES {
             let params = vec![
                 ("response_groups".into(), LIBRARY_RESPONSE_GROUPS.into()),
                 ("num_results".into(), num_results.to_string()),
@@ -570,20 +924,41 @@ impl AudibleClient {
                 .cloned()
                 .unwrap_or_default();
             let count = items.len();
-            all_items.extend(items);
-            if count < num_results {
+            let mut new_in_page = 0usize;
+            for item in items {
+                if let Some(asin) = item.get("asin").and_then(|v| v.as_str()) {
+                    if seen_asins.insert(asin.to_string()) {
+                        new_in_page += 1;
+                        all_items.push(item);
+                    }
+                } else {
+                    new_in_page += 1;
+                    all_items.push(item);
+                }
+            }
+            if count < num_results || new_in_page == 0 {
                 break;
             }
             page += 1;
         }
-        Ok(all_items)
+
+        let arc_items = Arc::new(all_items);
+        self.library_cache.write().await.insert(
+            sort_by.to_string(),
+            LibraryCacheEntry {
+                fetched_at_ms: Utc::now().timestamp_millis(),
+                items: Arc::clone(&arc_items),
+            },
+        );
+        Ok(arc_items)
     }
 
     pub async fn get_library(&self, q: &LibraryQuery) -> Result<Value> {
-        let mut items = self.fetch_all_library_items(&q.sort_by).await?;
+        let cached_items = self.fetch_all_library_items(&q.sort_by).await?;
+        let mut extra_episodes = Vec::new();
 
         if q.include_podcasts {
-            let podcast_asins: Vec<String> = items
+            let podcast_asins: Vec<String> = cached_items
                 .iter()
                 .filter(|b| {
                     matches!(
@@ -596,6 +971,7 @@ impl AudibleClient {
                         .and_then(|v| v.as_str())
                         .map(|s| s.to_string())
                 })
+                .take(25)
                 .collect();
 
             for parent_asin in podcast_asins {
@@ -609,20 +985,21 @@ impl AudibleClient {
                     .await
                     && let Some(children) = resp.get("items").and_then(|v| v.as_array())
                 {
-                    items.extend(children.iter().cloned());
+                    extra_episodes.extend(children.iter().cloned());
                 }
             }
         }
 
-        let total_library = items.len();
-        let q_lower = q.query.as_deref().map(|s| s.to_ascii_lowercase());
-        let a_lower = q.author.as_deref().map(|s| s.to_ascii_lowercase());
-        let s_lower = q.series.as_deref().map(|s| s.to_ascii_lowercase());
-        let g_lower = q.genre.as_deref().map(|s| s.to_ascii_lowercase());
-        let st_lower = q.status.as_deref().map(|s| s.to_ascii_lowercase());
+        let total_library = cached_items.len() + extra_episodes.len();
+        let q_lower = q.query.as_deref().map(str::to_lowercase);
+        let a_lower = q.author.as_deref().map(str::to_lowercase);
+        let s_lower = q.series.as_deref().map(str::to_lowercase);
+        let g_lower = q.genre.as_deref().map(str::to_lowercase);
+        let st_lower = q.status.as_deref().map(str::to_ascii_lowercase);
 
-        let filtered: Vec<&Value> = items
+        let filtered: Vec<&Value> = cached_items
             .iter()
+            .chain(extra_episodes.iter())
             .filter(|book| {
                 if let Some(ql) = &q_lower {
                     let mut haystack = String::new();
@@ -650,13 +1027,13 @@ impl AudibleClient {
                             }
                         }
                     }
-                    if !haystack.to_ascii_lowercase().contains(ql) {
+                    if !haystack.to_lowercase().contains(ql) {
                         return false;
                     }
                 }
                 if let Some(al) = &a_lower {
                     let authors = extract_names(book.get("authors"));
-                    if !authors.iter().any(|n| n.to_ascii_lowercase().contains(al)) {
+                    if !authors.iter().any(|n| n.to_lowercase().contains(al)) {
                         return false;
                     }
                 }
@@ -667,7 +1044,7 @@ impl AudibleClient {
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|s| s.get("title").and_then(|v| v.as_str()))
-                                .map(|s| s.to_ascii_lowercase())
+                                .map(str::to_lowercase)
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -677,7 +1054,7 @@ impl AudibleClient {
                 }
                 if let Some(gl) = &g_lower {
                     let genres = extract_genres(book.get("category_ladders"));
-                    if !genres.iter().any(|g| g.to_ascii_lowercase().contains(gl)) {
+                    if !genres.iter().any(|g| g.to_lowercase().contains(gl)) {
                         return false;
                     }
                 }
@@ -726,6 +1103,7 @@ impl AudibleClient {
         include_chapters: bool,
         include_annotations: bool,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let lib_params = vec![("response_groups".into(), LIBRARY_RESPONSE_GROUPS.into())];
         let (raw, in_library) = match self
             .signed_request(
@@ -738,7 +1116,9 @@ impl AudibleClient {
             .await
         {
             Ok(resp) => (resp.get("item").cloned().unwrap_or(resp), true),
-            Err(_) => {
+            Err(AudibleError::ApiStatus {
+                status: 400 | 404, ..
+            }) => {
                 let cat_params = vec![("response_groups".into(), CATALOG_RESPONSE_GROUPS.into())];
                 let resp = self
                     .signed_request(
@@ -751,6 +1131,7 @@ impl AudibleClient {
                     .await?;
                 (resp.get("product").cloned().unwrap_or(resp), false)
             }
+            Err(err) => return Err(err),
         };
 
         let mut result = format_book(&raw, true, None);
@@ -781,6 +1162,7 @@ impl AudibleClient {
     }
 
     pub async fn get_book_chapters(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let params = vec![
             (
                 "response_groups".into(),
@@ -857,6 +1239,7 @@ impl AudibleClient {
     }
 
     pub async fn get_book_annotations(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let params = vec![
             ("type".into(), "AUDI".into()),
             ("key".into(), asin.to_string()),
@@ -943,6 +1326,7 @@ impl AudibleClient {
         annotation_type: &str,
         text: Option<&str>,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         if position_ms < 0 {
             return Err(AudibleError::InvalidInput(
                 "position_ms cannot be negative".into(),
@@ -1042,6 +1426,7 @@ impl AudibleClient {
         position_ms: i64,
         annotation_type: Option<&str>,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let filter_type = match annotation_type.map(|s| s.trim().to_ascii_lowercase()) {
             None => None,
             Some(ref s) if s.is_empty() => None,
@@ -1112,6 +1497,7 @@ impl AudibleClient {
     }
 
     pub async fn mark_book_finished(&self, asin: &str, finished: bool) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let body = json!({
             "items": [{
@@ -1123,6 +1509,7 @@ impl AudibleClient {
         let resp = self
             .signed_request(Method::POST, "stats/status/finished", &[], Some(&body), &[])
             .await?;
+        self.clear_cache().await;
         Ok(json!({
             "asin": asin,
             "is_finished": finished,
@@ -1136,6 +1523,12 @@ impl AudibleClient {
         position_ms: i64,
         acr: Option<&str>,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
+        if position_ms < 0 {
+            return Err(AudibleError::InvalidInput(
+                "position_ms cannot be negative".into(),
+            ));
+        }
         let resolved_acr = match acr.filter(|s| !s.trim().is_empty()) {
             Some(a) => a.to_string(),
             None => self
@@ -1161,6 +1554,7 @@ impl AudibleClient {
                 &[],
             )
             .await?;
+        self.clear_cache().await;
         Ok(json!({
             "asin": asin,
             "acr": resolved_acr,
@@ -1180,6 +1574,7 @@ impl AudibleClient {
     /// `annotations/lastpositions`, `content/{asin}/metadata` (chapters + ACR),
     /// and FionaCDE Sidecar `lastPositionHeard`.
     pub async fn get_whispersync_position(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let asins = vec![asin.to_string()];
         let (last_pos_res, chapters_res, sidecar_res) = tokio::join!(
             self.batch_last_positions(&asins),
@@ -1436,7 +1831,7 @@ impl AudibleClient {
 
         let st = status.to_ascii_lowercase();
         let mut entries: Vec<(String, Value)> = Vec::new();
-        for book in &items {
+        for book in items.iter() {
             let asin = match book.get("asin").and_then(|v| v.as_str()) {
                 Some(a) => a,
                 None => continue,
@@ -1620,6 +2015,7 @@ impl AudibleClient {
         asin: &str,
         output_path: &std::path::Path,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let info = self.get_companion_pdf(asin).await?;
         let url = info
             .get("pdf_url")
@@ -1636,34 +2032,20 @@ impl AudibleClient {
             })?
             .to_string();
 
-        let resp = self.http.get(&url).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AudibleError::ApiStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        let bytes = resp.bytes().await?;
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(output_path, &bytes)?;
+        let (bytes_written, _) = self.download_asset_to_path(&url, output_path).await?;
 
         Ok(json!({
             "asin": asin,
             "title": info.get("title"),
             "url": url,
             "output_path": output_path.to_string_lossy(),
-            "bytes_written": bytes.len(),
+            "bytes_written": bytes_written,
         }))
     }
 
     /// Download a book's cover artwork image to a local file path.
     pub async fn download_cover(&self, asin: &str, output_path: &std::path::Path) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let details = self.get_book_details(asin, false, false).await?;
         let url = details
             .get("cover_url")
@@ -1676,27 +2058,7 @@ impl AudibleClient {
             })?
             .to_string();
 
-        let resp = self.http.get(&url).send().await?;
-        let status = resp.status();
-        let content_type = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(AudibleError::ApiStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        let bytes = resp.bytes().await?;
-        if let Some(parent) = output_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(output_path, &bytes)?;
+        let (bytes_written, content_type) = self.download_asset_to_path(&url, output_path).await?;
 
         Ok(json!({
             "asin": asin,
@@ -1704,7 +2066,7 @@ impl AudibleClient {
             "url": url,
             "content_type": content_type,
             "output_path": output_path.to_string_lossy(),
-            "bytes_written": bytes.len(),
+            "bytes_written": bytes_written,
         }))
     }
 
@@ -1777,7 +2139,7 @@ impl AudibleClient {
         let st = status.to_ascii_lowercase();
         let mut enriched: Vec<(String, Value)> = Vec::new();
 
-        for book in &items {
+        for book in items.iter() {
             let asin = book.get("asin").and_then(|v| v.as_str());
             let pos = asin.and_then(|a| positions.get(a));
             let is_fin = book
@@ -1934,6 +2296,7 @@ impl AudibleClient {
     }
 
     pub async fn get_similar_books(&self, asin: &str, num_results: usize) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let params = vec![
             ("num_results".into(), num_results.clamp(1, 50).to_string()),
             ("response_groups".into(), CATALOG_RESPONSE_GROUPS.into()),
@@ -1993,6 +2356,7 @@ impl AudibleClient {
         limit: usize,
         sort_by: &str,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let params = vec![
             ("limit".into(), limit.clamp(1, 50).to_string()),
             ("sort_by".into(), sort_by.to_string()),
@@ -2043,9 +2407,10 @@ impl AudibleClient {
 
     pub async fn get_wishlist(&self) -> Result<Value> {
         let mut all_products = Vec::new();
+        let mut seen_asins = HashSet::new();
         let mut page = 0usize;
         let num_results = 50usize;
-        loop {
+        while page < MAX_PAGINATION_PAGES {
             let params = vec![
                 ("response_groups".into(), WISHLIST_RESPONSE_GROUPS.into()),
                 ("num_results".into(), num_results.to_string()),
@@ -2060,8 +2425,19 @@ impl AudibleClient {
                 .cloned()
                 .unwrap_or_default();
             let count = products.len();
-            all_products.extend(products);
-            if count < num_results {
+            let mut new_in_page = 0usize;
+            for p in products {
+                if let Some(asin) = p.get("asin").and_then(|v| v.as_str()) {
+                    if seen_asins.insert(asin.to_string()) {
+                        new_in_page += 1;
+                        all_products.push(p);
+                    }
+                } else {
+                    new_in_page += 1;
+                    all_products.push(p);
+                }
+            }
+            if count < num_results || new_in_page == 0 {
                 break;
             }
             page += 1;
@@ -2077,6 +2453,7 @@ impl AudibleClient {
     }
 
     pub async fn add_to_wishlist(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let body = json!({"asin": asin});
         let resp = self
             .signed_request(Method::POST, "wishlist", &[], Some(&body), &[])
@@ -2085,6 +2462,7 @@ impl AudibleClient {
     }
 
     pub async fn remove_from_wishlist(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let resp = self
             .signed_request(Method::DELETE, &format!("wishlist/{asin}"), &[], None, &[])
             .await?;
@@ -2101,6 +2479,7 @@ impl AudibleClient {
     }
 
     pub async fn get_collection_items(&self, collection_id: &str) -> Result<Value> {
+        let collection_id = validate_path_segment(collection_id, "collection_id")?;
         self.signed_request(
             Method::GET,
             &format!("collections/{collection_id}/items"),
@@ -2112,8 +2491,14 @@ impl AudibleClient {
     }
 
     pub async fn create_collection(&self, name: &str, description: &str) -> Result<Value> {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            return Err(AudibleError::InvalidInput(
+                "Collection name cannot be empty".into(),
+            ));
+        }
         let body = json!({
-            "name": name,
+            "name": trimmed_name,
             "description": description,
         });
         self.signed_request(Method::POST, "collections", &[], Some(&body), &[])
@@ -2121,7 +2506,17 @@ impl AudibleClient {
     }
 
     pub async fn add_to_collection(&self, collection_id: &str, asins: &[String]) -> Result<Value> {
-        let body = json!({"asins": asins});
+        let collection_id = validate_path_segment(collection_id, "collection_id")?;
+        if asins.is_empty() {
+            return Err(AudibleError::InvalidInput(
+                "At least one ASIN is required".into(),
+            ));
+        }
+        let validated: Vec<&str> = asins
+            .iter()
+            .map(|a| validate_path_segment(a, "asin"))
+            .collect::<Result<Vec<_>>>()?;
+        let body = json!({"asins": validated});
         self.signed_request(
             Method::POST,
             &format!("collections/{collection_id}/items"),
@@ -2137,7 +2532,17 @@ impl AudibleClient {
         collection_id: &str,
         asins: &[String],
     ) -> Result<Value> {
-        let params = vec![("asins".into(), asins.join(","))];
+        let collection_id = validate_path_segment(collection_id, "collection_id")?;
+        if asins.is_empty() {
+            return Err(AudibleError::InvalidInput(
+                "At least one ASIN is required".into(),
+            ));
+        }
+        let validated: Vec<&str> = asins
+            .iter()
+            .map(|a| validate_path_segment(a, "asin"))
+            .collect::<Result<Vec<_>>>()?;
+        let params = vec![("asins".into(), validated.join(","))];
         self.signed_request(
             Method::DELETE,
             &format!("collections/{collection_id}/items"),
@@ -2154,6 +2559,7 @@ impl AudibleClient {
 
     /// Add an audiobook or Plus/AYCL title to the user's Audible library.
     pub async fn add_to_library(&self, asin: &str, is_aycl: bool) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         if !is_aycl && !self.purchasing_enabled {
             return Err(AudibleError::InvalidInput(
                 "Non-Plus (purchasing/credit) add_to_library is disabled by default. Call `with_purchasing_enabled(true)` on AudibleClient to opt in.".into(),
@@ -2164,6 +2570,7 @@ impl AudibleClient {
         let resp = self
             .signed_request(method, "library/item", &[], Some(&body), &[])
             .await?;
+        self.clear_cache().await;
         Ok(json!({
             "asin": asin,
             "is_aycl": is_aycl,
@@ -2174,9 +2581,11 @@ impl AudibleClient {
 
     /// Remove a Plus/AYCL or removable title from the user's Audible library.
     pub async fn remove_from_library(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let resp = self
             .signed_request(Method::DELETE, &format!("library/{asin}"), &[], None, &[])
             .await?;
+        self.clear_cache().await;
         Ok(json!({
             "asin": asin,
             "removed": true,
@@ -2186,6 +2595,7 @@ impl AudibleClient {
 
     /// List episodes for a podcast series by parent ASIN (checks library first, falls back to catalog).
     pub async fn get_podcast_episodes(&self, parent_asin: &str, limit: usize) -> Result<Value> {
+        let parent_asin = validate_path_segment(parent_asin, "parent_asin")?;
         let num_results = limit.clamp(1, 1000);
         let lib_params = vec![
             ("parent_asin".into(), parent_asin.to_string()),
@@ -2201,7 +2611,10 @@ impl AudibleClient {
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default(),
-            Err(_) => Vec::new(),
+            Err(AudibleError::ApiStatus {
+                status: 400 | 404, ..
+            }) => Vec::new(),
+            Err(err) => return Err(err),
         };
 
         let (source, raw_items) = if !lib_items.is_empty() {
@@ -2237,6 +2650,7 @@ impl AudibleClient {
 
     /// Retrieve companion PDF / supplementary material URLs for an Audible book.
     pub async fn get_companion_pdf(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let params = vec![(
             "response_groups".into(),
             "media,product_attrs,product_desc,relationships,pdf_url".into(),
@@ -2281,6 +2695,7 @@ impl AudibleClient {
         drm_type: &str,
         decrypt_voucher: bool,
     ) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let normalized_drm = match drm_type.to_ascii_lowercase().as_str() {
             "adrm" | "aaxc" => "Adrm",
             "mpeg" | "aax" => "Mpeg",
@@ -2473,6 +2888,7 @@ impl AudibleClient {
 
     /// Fetch detailed catalog metadata for a single product ASIN (including relationships & series).
     pub async fn get_catalog_product(&self, asin: &str) -> Result<Value> {
+        let asin = validate_path_segment(asin, "asin")?;
         let params = vec![("response_groups".into(), CATALOG_RESPONSE_GROUPS.into())];
         let resp = self
             .signed_request(
@@ -2489,6 +2905,7 @@ impl AudibleClient {
 
     /// Fetch a series product and all its child books sorted by sequence number.
     pub async fn get_series_books(&self, series_asin: &str, limit: usize) -> Result<Value> {
+        let series_asin = validate_path_segment(series_asin, "series_asin")?;
         let params = vec![("response_groups".into(), CATALOG_RESPONSE_GROUPS.into())];
         let resp = self
             .signed_request(
@@ -2650,6 +3067,7 @@ impl AudibleClient {
         name: Option<&str>,
         description: Option<&str>,
     ) -> Result<Value> {
+        let collection_id = validate_path_segment(collection_id, "collection_id")?;
         let mut body = Map::new();
         if let Some(n) = name {
             body.insert("name".into(), Value::String(n.to_string()));
@@ -2674,6 +3092,7 @@ impl AudibleClient {
     }
 
     pub async fn delete_collection(&self, collection_id: &str) -> Result<Value> {
+        let collection_id = validate_path_segment(collection_id, "collection_id")?;
         let resp = self
             .signed_request(
                 Method::DELETE,
@@ -2687,6 +3106,339 @@ impl AudibleClient {
             "collection_id": collection_id,
             "deleted": true,
             "response": resp,
+        }))
+    }
+
+    // ------------------------------------------------------------------
+    // Cross-Library Annotation Search & Series Listening Progress
+    // ------------------------------------------------------------------
+
+    /// Search bookmarks, notes, and clips across multiple books in the user's library
+    /// (or an explicit list of ASINs) via FionaCDE Sidecar.
+    pub async fn search_annotations(
+        &self,
+        query: Option<&str>,
+        asins: Option<&[String]>,
+        status: &str,
+        annotation_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Value> {
+        let filter_type = match annotation_type.map(|s| s.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(ref s) if s.is_empty() => None,
+            Some(ref s) if s == "bookmark" || s == "audible.bookmark" => {
+                Some("audible.bookmark".to_string())
+            }
+            Some(ref s) if s == "note" || s == "audible.note" => Some("audible.note".to_string()),
+            Some(ref s) if s == "clip" || s == "audible.clip" => Some("audible.clip".to_string()),
+            Some(other) => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported annotation_type '{other}'. Expected 'bookmark', 'note', or 'clip'"
+                )));
+            }
+        };
+
+        let q_lower = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        // Build candidate book list: (asin, title, authors)
+        let mut target_books: Vec<(String, Option<String>, Vec<String>)> = Vec::new();
+        if let Some(explicit_asins) = asins.filter(|a| !a.is_empty()) {
+            let lib_map: HashMap<String, (Option<String>, Vec<String>)> = self
+                .fetch_all_library_items("-PurchaseDate")
+                .await
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|b| {
+                            let asin = b.get("asin").and_then(|v| v.as_str())?.to_string();
+                            let title = b.get("title").and_then(|v| v.as_str()).map(String::from);
+                            let authors = extract_names(b.get("authors"));
+                            Some((asin, (title, authors)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut seen = HashSet::new();
+            for raw_asin in explicit_asins.iter().take(50) {
+                let valid = validate_path_segment(raw_asin, "asin")?;
+                if seen.insert(valid.to_string()) {
+                    let (title, authors) =
+                        lib_map.get(valid).cloned().unwrap_or((None, Vec::new()));
+                    target_books.push((valid.to_string(), title, authors));
+                }
+            }
+        } else {
+            let items = self.fetch_all_library_items("-PurchaseDate").await?;
+            let st = status.trim().to_ascii_lowercase();
+            for book in items.iter() {
+                let Some(asin) = book.get("asin").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if validate_path_segment(asin, "asin").is_err() {
+                    continue;
+                }
+                let is_fin = book
+                    .get("is_finished")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let pct = book
+                    .get("percent_complete")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                match st.as_str() {
+                    "in_progress" if is_fin || pct <= 0.0 => continue,
+                    "finished" if !is_fin => continue,
+                    "all" => {}
+                    _ if !is_fin && pct <= 0.0 => continue,
+                    _ => {}
+                }
+                let title = book.get("title").and_then(|v| v.as_str()).map(String::from);
+                let authors = extract_names(book.get("authors"));
+                target_books.push((asin.to_string(), title, authors));
+                if target_books.len() >= 25 {
+                    break;
+                }
+            }
+        }
+
+        let books_scanned = target_books.len();
+        let mut all_matches = Vec::new();
+        for chunk in target_books.chunks(4) {
+            let batch_results: Vec<Result<Value>> = match chunk.len() {
+                1 => vec![self.get_book_annotations(&chunk[0].0).await],
+                2 => {
+                    let (r0, r1) = tokio::join!(
+                        self.get_book_annotations(&chunk[0].0),
+                        self.get_book_annotations(&chunk[1].0),
+                    );
+                    vec![r0, r1]
+                }
+                3 => {
+                    let (r0, r1, r2) = tokio::join!(
+                        self.get_book_annotations(&chunk[0].0),
+                        self.get_book_annotations(&chunk[1].0),
+                        self.get_book_annotations(&chunk[2].0),
+                    );
+                    vec![r0, r1, r2]
+                }
+                _ => {
+                    let (r0, r1, r2, r3) = tokio::join!(
+                        self.get_book_annotations(&chunk[0].0),
+                        self.get_book_annotations(&chunk[1].0),
+                        self.get_book_annotations(&chunk[2].0),
+                        self.get_book_annotations(&chunk[3].0),
+                    );
+                    vec![r0, r1, r2, r3]
+                }
+            };
+
+            for ((asin, title, authors), res) in chunk.iter().zip(batch_results) {
+                let Ok(ann_payload) = res else {
+                    continue;
+                };
+                let Some(annotations) = ann_payload.get("annotations").and_then(|v| v.as_array())
+                else {
+                    continue;
+                };
+                for ann in annotations {
+                    let ann_type = ann.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(ref ft) = filter_type
+                        && ann_type != ft
+                    {
+                        continue;
+                    }
+                    let text_str = ann.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(ref ql) = q_lower {
+                        let mut haystack = String::with_capacity(text_str.len() + 64);
+                        haystack.push_str(text_str);
+                        if let Some(t) = title {
+                            haystack.push(' ');
+                            haystack.push_str(t);
+                        }
+                        for a in authors {
+                            haystack.push(' ');
+                            haystack.push_str(a);
+                        }
+                        if !haystack.to_lowercase().contains(ql) {
+                            continue;
+                        }
+                    }
+                    let mut entry = Map::new();
+                    entry.insert("asin".into(), Value::String(asin.clone()));
+                    if let Some(t) = title {
+                        entry.insert("book_title".into(), Value::String(t.clone()));
+                    }
+                    if !authors.is_empty() {
+                        entry.insert("authors".into(), json!(authors));
+                    }
+                    if let Some(obj) = ann.as_object() {
+                        for (k, v) in obj {
+                            entry.insert(k.clone(), v.clone());
+                        }
+                    }
+                    all_matches.push(Value::Object(entry));
+                }
+            }
+        }
+
+        let total_matches = all_matches.len();
+        let cap = if limit == 0 { 50 } else { limit.min(500) };
+        all_matches.truncate(cap);
+
+        Ok(json!({
+            "query": query,
+            "status_filter": status,
+            "annotation_type": filter_type,
+            "books_scanned": books_scanned,
+            "total_matches": total_matches,
+            "returned": all_matches.len(),
+            "matches": all_matches,
+        }))
+    }
+
+    /// Cross-reference all books in an Audible series against the user's owned library
+    /// and Whispersync playback positions to show completion status, missing titles, and
+    /// the recommended next book in reading order.
+    pub async fn get_series_progress(&self, series_asin: &str, limit: usize) -> Result<Value> {
+        let series_asin = validate_path_segment(series_asin, "series_asin")?;
+        let (series_res, library_res) = tokio::join!(
+            self.get_series_books(series_asin, limit),
+            self.fetch_all_library_items("-PurchaseDate"),
+        );
+        let series_val = series_res?;
+        let library_items = library_res?;
+
+        let lib_by_asin: HashMap<String, &Value> = library_items
+            .iter()
+            .filter_map(|item| {
+                let asin = item.get("asin").and_then(|v| v.as_str())?.to_string();
+                Some((asin, item))
+            })
+            .collect();
+
+        let series_books = series_val
+            .get("books")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let owned_series_asins: Vec<String> = series_books
+            .iter()
+            .filter_map(|b| b.get("asin").and_then(|v| v.as_str()))
+            .filter(|asin| lib_by_asin.contains_key(*asin))
+            .map(String::from)
+            .collect();
+
+        let positions = if owned_series_asins.is_empty() {
+            HashMap::new()
+        } else {
+            self.batch_last_positions(&owned_series_asins)
+                .await
+                .unwrap_or_default()
+        };
+
+        let mut owned_count = 0usize;
+        let mut finished_count = 0usize;
+        let mut in_progress_count = 0usize;
+        let mut unstarted_owned_count = 0usize;
+        let mut missing_count = 0usize;
+        let mut next_up: Option<Value> = None;
+        let mut enriched_books = Vec::with_capacity(series_books.len());
+
+        for mut book in series_books {
+            let asin = book
+                .get("asin")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let (in_library, is_finished, pct, status_label) =
+                if let Some(lib_item) = lib_by_asin.get(&asin) {
+                    owned_count += 1;
+                    let is_fin = lib_item
+                        .get("is_finished")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let pct = lib_item
+                        .get("percent_complete")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+                    let pos_ms = positions
+                        .get(&asin)
+                        .and_then(|p| p.get("position_ms"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if is_fin {
+                        finished_count += 1;
+                        (true, true, 100.0_f64.max(pct), "finished")
+                    } else if pct > 0.0 || pos_ms > 0 {
+                        in_progress_count += 1;
+                        (true, false, pct, "in_progress")
+                    } else {
+                        unstarted_owned_count += 1;
+                        (true, false, 0.0, "unstarted")
+                    }
+                } else {
+                    missing_count += 1;
+                    (false, false, 0.0, "not_owned")
+                };
+
+            if let Some(obj) = book.as_object_mut() {
+                obj.insert("in_library".into(), Value::Bool(in_library));
+                obj.insert("is_finished".into(), Value::Bool(is_finished));
+                obj.insert("percent_complete".into(), json!(pct));
+                obj.insert("progress_status".into(), Value::String(status_label.into()));
+                if let Some(lp) = positions.get(&asin)
+                    && let Some(pos_ms) = lp.get("position_ms").and_then(|v| v.as_i64())
+                {
+                    obj.insert(
+                        "last_position".into(),
+                        json!({
+                            "position_ms": pos_ms,
+                            "position_hms": ms_to_hms(Some(pos_ms)),
+                            "last_updated": lp.get("last_updated"),
+                            "status": lp.get("status"),
+                        }),
+                    );
+                }
+            }
+
+            if !is_finished && next_up.is_none() {
+                next_up = Some(json!({
+                    "asin": asin,
+                    "title": book.get("title"),
+                    "series_sequence": book.get("series_sequence"),
+                    "in_library": in_library,
+                    "progress_status": status_label,
+                    "percent_complete": pct,
+                }));
+            }
+
+            enriched_books.push(book);
+        }
+
+        let total_in_series = enriched_books.len();
+        let series_completion_percent = if total_in_series > 0 {
+            (((finished_count as f64) / (total_in_series as f64)) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        Ok(json!({
+            "series_asin": series_asin,
+            "series_title": series_val.get("series_title"),
+            "total_in_series": total_in_series,
+            "owned_count": owned_count,
+            "finished_count": finished_count,
+            "in_progress_count": in_progress_count,
+            "unstarted_owned_count": unstarted_owned_count,
+            "missing_count": missing_count,
+            "series_completion_percent": series_completion_percent,
+            "next_up": next_up,
+            "books": enriched_books,
         }))
     }
 
@@ -2864,11 +3616,12 @@ impl AudibleClient {
         params: Option<&HashMap<String, String>>,
         body: Option<&Value>,
     ) -> Result<Value> {
-        if !self.purchasing_enabled && is_purchasing_api_request(method, path) {
+        let validated_path = validate_raw_api_path(path)?;
+        if !self.purchasing_enabled && is_purchasing_api_request(method, validated_path) {
             return Err(AudibleError::InvalidInput(format!(
                 "Purchasing/billing API call '{} {}' is disabled by default. Call `with_purchasing_enabled(true)` on AudibleClient to opt in.",
                 method.to_ascii_uppercase(),
-                path
+                validated_path
             )));
         }
         let verb = match method.to_ascii_uppercase().as_str() {
@@ -2885,7 +3638,7 @@ impl AudibleClient {
         let query_pairs: Vec<(String, String)> = params
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
-        self.signed_request(verb, path, &query_pairs, body, &[])
+        self.signed_request(verb, validated_path, &query_pairs, body, &[])
             .await
     }
 }

@@ -209,6 +209,44 @@ enum Commands {
         #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
         password: Option<String>,
     },
+    /// Search bookmarks, notes, and clips across your Audible library.
+    SearchNotes {
+        /// Case-insensitive text search across annotation text, book title, and authors.
+        #[arg(short, long)]
+        query: Option<String>,
+        /// Explicit book ASIN(s) to scan (omit to scan library books matching --status).
+        #[arg(long = "asin")]
+        asins: Vec<String>,
+        /// Library filter when --asin is omitted ('started', 'in_progress', 'finished', 'all').
+        #[arg(long, default_value = "started")]
+        status: String,
+        /// Optional annotation type filter ('bookmark', 'note', or 'clip').
+        #[arg(long)]
+        kind: Option<String>,
+        /// Maximum matching annotations to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Inspect reading/listening progress across all books in an Audible series.
+    Series {
+        /// Audible series ASIN.
+        series_asin: String,
+        /// Max books in the series to inspect (1-50).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
     /// Download a book's unencrypted companion PDF.
     DownloadPdf {
         /// Audible product ASIN.
@@ -448,6 +486,32 @@ async fn main() -> Result<()> {
             profile,
             password,
         } => run_export_notes(&asin, output, profile.as_deref(), password.as_deref()).await,
+        Commands::SearchNotes {
+            query,
+            asins,
+            status,
+            kind,
+            limit,
+            profile,
+            password,
+        } => {
+            run_search_notes(
+                query.as_deref(),
+                &asins,
+                &status,
+                kind.as_deref(),
+                limit,
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
+        Commands::Series {
+            series_asin,
+            limit,
+            profile,
+            password,
+        } => run_series(&series_asin, limit, profile.as_deref(), password.as_deref()).await,
         Commands::DownloadPdf {
             asin,
             output,
@@ -542,12 +606,23 @@ async fn run_serve(
         }
         Transport::StreamableHttp => {
             let addr = format!("{host}:{port}");
+            let is_loopback = matches!(host, "127.0.0.1" | "::1" | "localhost");
+            if !is_loopback && bearer_token.as_deref().unwrap_or("").is_empty() {
+                eprintln!(
+                    "Warning: binding Streamable HTTP MCP to non-loopback host '{host}' without --api-key / MCP_API_KEY."
+                );
+            }
             let router = build_http_router(server, bearer_token);
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             eprintln!(
                 "audible-mcp streamable-http listening on http://{addr}/mcp (health: http://{addr}/health, lazy={lazy})"
             );
-            axum::serve(listener, router).await?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("Shutting down audible-mcp HTTP server...");
+                })
+                .await?;
         }
     }
     Ok(())
@@ -802,6 +877,38 @@ async fn run_export_notes(
     } else {
         print!("{md}");
     }
+    Ok(())
+}
+
+async fn run_search_notes(
+    query: Option<&str>,
+    asins: &[String],
+    status: &str,
+    kind: Option<&str>,
+    limit: usize,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let explicit_asins = if asins.is_empty() { None } else { Some(asins) };
+    let res = client
+        .search_annotations(query, explicit_asins, status, kind, limit)
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+async fn run_series(
+    series_asin: &str,
+    limit: usize,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client.get_series_progress(series_asin, limit).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
     Ok(())
 }
 
