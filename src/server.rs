@@ -873,14 +873,15 @@ impl AudibleMcpServer {
     }
 
     fn tool_available(&self, name: &str) -> bool {
-        if self.tool_router.get(name).is_none() {
-            return false;
-        }
+        let exists = self.tool_router.get(name).is_some();
         #[cfg(target_arch = "wasm32")]
-        if name == "download_audiobook" {
-            return false;
+        {
+            exists && name != "download_audiobook"
         }
-        true
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            exists
+        }
     }
 
     fn lazy_meta_tools() -> Vec<Tool> {
