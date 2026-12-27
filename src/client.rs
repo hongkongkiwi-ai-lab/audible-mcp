@@ -873,6 +873,186 @@ impl AudibleClient {
         }))
     }
 
+    /// Create a bookmark, note, or clip annotation in Audible's FionaCDE Sidecar service.
+    ///
+    /// Fetches the current Sidecar records, appends the new annotation record, and POSTs
+    /// the updated Sidecar payload back to `FionaCDEServiceEngine/sidecar`.
+    pub async fn create_book_annotation(
+        &self,
+        asin: &str,
+        position_ms: i64,
+        end_position_ms: Option<i64>,
+        annotation_type: &str,
+        text: Option<&str>,
+    ) -> Result<Value> {
+        if position_ms < 0 {
+            return Err(AudibleError::InvalidInput(
+                "position_ms cannot be negative".into(),
+            ));
+        }
+        let normalized_type = match annotation_type.trim().to_ascii_lowercase().as_str() {
+            "" | "bookmark" | "audible.bookmark" => "audible.bookmark",
+            "note" | "audible.note" => "audible.note",
+            "clip" | "audible.clip" => "audible.clip",
+            other => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported annotation_type '{other}'. Expected 'bookmark', 'note', or 'clip'"
+                )));
+            }
+        };
+        if let Some(ep) = end_position_ms
+            && ep < position_ms
+        {
+            return Err(AudibleError::InvalidInput(
+                "end_position_ms cannot be less than position_ms".into(),
+            ));
+        }
+
+        let params = vec![
+            ("type".into(), "AUDI".into()),
+            ("key".into(), asin.to_string()),
+        ];
+        let existing = self
+            .signed_request(Method::GET, &self.sidecar_url, &params, None, &[])
+            .await
+            .unwrap_or_else(|_| json!({"payload": {"records": []}}));
+
+        let mut payload_obj = existing
+            .get("payload")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let mut records = payload_obj
+            .get("records")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let mut new_rec = Map::new();
+        new_rec.insert("type".into(), Value::String(normalized_type.to_string()));
+        new_rec.insert(
+            "startPosition".into(),
+            Value::String(position_ms.to_string()),
+        );
+        if let Some(ep) = end_position_ms.or_else(|| {
+            if normalized_type == "audible.clip" {
+                Some(position_ms + 30_000)
+            } else {
+                None
+            }
+        }) {
+            new_rec.insert("endPosition".into(), Value::String(ep.to_string()));
+        }
+        if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            new_rec.insert("text".into(), Value::String(t.to_string()));
+        }
+        new_rec.insert("creationTime".into(), Value::String(now.clone()));
+        new_rec.insert("lastModificationTime".into(), Value::String(now.clone()));
+
+        let created_val = Value::Object(new_rec);
+        records.push(created_val.clone());
+        payload_obj.insert("records".into(), Value::Array(records.clone()));
+
+        let body = json!({
+            "payload": Value::Object(payload_obj),
+        });
+        let resp = self
+            .signed_request(Method::POST, &self.sidecar_url, &params, Some(&body), &[])
+            .await?;
+
+        Ok(json!({
+            "asin": asin,
+            "created": {
+                "type": normalized_type,
+                "start_position_ms": position_ms,
+                "start_hms": ms_to_hms(Some(position_ms)),
+                "end_position_ms": created_val.get("endPosition").and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()),
+                "text": created_val.get("text"),
+                "creation_time": now,
+            },
+            "total_annotations": records.len(),
+            "response": resp,
+        }))
+    }
+
+    /// Delete one or more annotations at `position_ms` (optionally filtered by `annotation_type`)
+    /// from Audible's FionaCDE Sidecar service.
+    pub async fn delete_book_annotation(
+        &self,
+        asin: &str,
+        position_ms: i64,
+        annotation_type: Option<&str>,
+    ) -> Result<Value> {
+        let filter_type = match annotation_type.map(|s| s.trim().to_ascii_lowercase()) {
+            None => None,
+            Some(ref s) if s.is_empty() => None,
+            Some(ref s) if s == "bookmark" || s == "audible.bookmark" => Some("audible.bookmark"),
+            Some(ref s) if s == "note" || s == "audible.note" => Some("audible.note"),
+            Some(ref s) if s == "clip" || s == "audible.clip" => Some("audible.clip"),
+            Some(other) => {
+                return Err(AudibleError::InvalidInput(format!(
+                    "Unsupported annotation_type '{other}'. Expected 'bookmark', 'note', or 'clip'"
+                )));
+            }
+        };
+
+        let params = vec![
+            ("type".into(), "AUDI".into()),
+            ("key".into(), asin.to_string()),
+        ];
+        let existing = self
+            .signed_request(Method::GET, &self.sidecar_url, &params, None, &[])
+            .await?;
+
+        let mut payload_obj = existing
+            .get("payload")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let records = payload_obj
+            .get("records")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let original_len = records.len();
+        let kept: Vec<Value> = records
+            .into_iter()
+            .filter(|rec| {
+                let sp = rec
+                    .get("startPosition")
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+                let rec_type = rec.get("type").and_then(|v| v.as_str());
+                let pos_matches = sp == Some(position_ms);
+                let type_matches = filter_type.is_none_or(|ft| rec_type == Some(ft));
+                !(pos_matches && type_matches)
+            })
+            .collect();
+
+        let deleted_count = original_len - kept.len();
+        if deleted_count == 0 {
+            return Err(AudibleError::InvalidInput(format!(
+                "No annotation found for ASIN '{asin}' at position_ms {position_ms}"
+            )));
+        }
+
+        payload_obj.insert("records".into(), Value::Array(kept.clone()));
+        let body = json!({
+            "payload": Value::Object(payload_obj),
+        });
+        let resp = self
+            .signed_request(Method::POST, &self.sidecar_url, &params, Some(&body), &[])
+            .await?;
+
+        Ok(json!({
+            "asin": asin,
+            "deleted_count": deleted_count,
+            "remaining_annotations": kept.len(),
+            "response": resp,
+        }))
+    }
+
     pub async fn mark_book_finished(&self, asin: &str, finished: bool) -> Result<Value> {
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let body = json!({

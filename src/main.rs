@@ -11,9 +11,10 @@ use audible_mcp::auth::{
     list_profiles_info, load_authenticator, register_device, remove_profile_from_config,
     save_profile_to_config,
 };
-use audible_mcp::client::{AudibleClient, WhispersyncSyncRequest};
+use audible_mcp::client::{AudibleClient, WhispersyncSyncRequest, parse_hms_to_ms};
 use audible_mcp::crypto::AuthFileFormat;
 use audible_mcp::locale::Locale;
+use audible_mcp::player::AudioPlayerHandle;
 use audible_mcp::server::{AudibleMcpServer, build_http_router};
 
 #[derive(Parser)]
@@ -228,6 +229,81 @@ enum Commands {
         #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
         password: Option<String>,
     },
+    /// Create a bookmark, note, or clip annotation in Audible Sidecar.
+    BookmarkAdd {
+        /// Audible product ASIN.
+        asin: String,
+        /// Start position in milliseconds.
+        #[arg(long)]
+        ms: Option<i64>,
+        /// Start position as 'H:MM:SS' or 'MM:SS'.
+        #[arg(long)]
+        hms: Option<String>,
+        /// Optional end position in milliseconds (for clips).
+        #[arg(long)]
+        end_ms: Option<i64>,
+        /// Annotation type: 'bookmark' (default), 'note', or 'clip'.
+        #[arg(long, default_value = "bookmark")]
+        kind: String,
+        /// Optional note text.
+        #[arg(long)]
+        text: Option<String>,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Delete a bookmark, note, or clip annotation at a position in Audible Sidecar.
+    BookmarkDelete {
+        /// Audible product ASIN.
+        asin: String,
+        /// Start position in milliseconds.
+        #[arg(long)]
+        ms: Option<i64>,
+        /// Start position as 'H:MM:SS' or 'MM:SS'.
+        #[arg(long)]
+        hms: Option<String>,
+        /// Optional filter: 'bookmark', 'note', or 'clip'.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
+    /// Play a local DRM-free audio file (.mp3, .m4a, .m4b, .flac, .wav, .ogg) with optional Whispersync.
+    Play {
+        /// Path to the local DRM-free audio file.
+        file: PathBuf,
+        /// Optional Audible ASIN to sync start/stop position with Whispersync.
+        #[arg(long)]
+        asin: Option<String>,
+        /// Start position in milliseconds (overrides Whispersync).
+        #[arg(long)]
+        ms: Option<i64>,
+        /// Start position as 'H:MM:SS' or 'MM:SS' (overrides Whispersync).
+        #[arg(long)]
+        hms: Option<String>,
+        /// Playback speed multiplier (0.25-4.0, default 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        speed: f32,
+        /// Playback volume multiplier (0.0-2.0, default 1.0).
+        #[arg(long, default_value_t = 1.0)]
+        volume: f32,
+        /// Disable automatic Whispersync pull on start and push on exit.
+        #[arg(long, default_value_t = false)]
+        no_sync: bool,
+        /// Profile name from ~/.audible/config.toml.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Optional decryption password for encrypted auth files.
+        #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
+        password: Option<String>,
+    },
 }
 
 fn prompt_password(prompt: &str) -> Result<String> {
@@ -366,6 +442,70 @@ async fn main() -> Result<()> {
             profile,
             password,
         } => run_download_cover(&asin, &output, profile.as_deref(), password.as_deref()).await,
+        Commands::BookmarkAdd {
+            asin,
+            ms,
+            hms,
+            end_ms,
+            kind,
+            text,
+            profile,
+            password,
+        } => {
+            run_bookmark_add(
+                &asin,
+                ms,
+                hms.as_deref(),
+                end_ms,
+                &kind,
+                text.as_deref(),
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
+        Commands::BookmarkDelete {
+            asin,
+            ms,
+            hms,
+            kind,
+            profile,
+            password,
+        } => {
+            run_bookmark_delete(
+                &asin,
+                ms,
+                hms.as_deref(),
+                kind.as_deref(),
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
+        Commands::Play {
+            file,
+            asin,
+            ms,
+            hms,
+            speed,
+            volume,
+            no_sync,
+            profile,
+            password,
+        } => {
+            run_play(
+                file,
+                asin,
+                ms,
+                hms.as_deref(),
+                speed,
+                volume,
+                no_sync,
+                profile.as_deref(),
+                password.as_deref(),
+            )
+            .await
+        }
     }
 }
 
@@ -666,5 +806,179 @@ async fn run_download_cover(
     let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
     let res = client.download_cover(asin, output).await?;
     println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bookmark_add(
+    asin: &str,
+    ms: Option<i64>,
+    hms: Option<&str>,
+    end_ms: Option<i64>,
+    kind: &str,
+    text: Option<&str>,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let pos_ms = match (ms, hms) {
+        (Some(v), _) => v,
+        (None, Some(h)) => parse_hms_to_ms(h)?,
+        (None, None) => anyhow::bail!("Provide either --ms or --hms"),
+    };
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client
+        .create_book_annotation(asin, pos_ms, end_ms, kind, text)
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+async fn run_bookmark_delete(
+    asin: &str,
+    ms: Option<i64>,
+    hms: Option<&str>,
+    kind: Option<&str>,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let pos_ms = match (ms, hms) {
+        (Some(v), _) => v,
+        (None, Some(h)) => parse_hms_to_ms(h)?,
+        (None, None) => anyhow::bail!("Provide either --ms or --hms"),
+    };
+    let (auth, resolved) = load_authenticator(profile, password)?;
+    let client = AudibleClient::from_authenticator(auth, Some(&resolved))?;
+    let res = client.delete_book_annotation(asin, pos_ms, kind).await?;
+    println!("{}", serde_json::to_string_pretty(&res)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_play(
+    file: PathBuf,
+    asin: Option<String>,
+    ms: Option<i64>,
+    hms: Option<&str>,
+    speed: f32,
+    volume: f32,
+    no_sync: bool,
+    profile: Option<&str>,
+    password: Option<&str>,
+) -> Result<()> {
+    let client = if !no_sync && asin.is_some() {
+        let (auth, resolved) = load_authenticator(profile, password)?;
+        Some(AudibleClient::from_authenticator(auth, Some(&resolved))?)
+    } else {
+        None
+    };
+
+    let mut start_ms = match (ms, hms) {
+        (Some(v), _) => Some(v),
+        (None, Some(h)) => Some(parse_hms_to_ms(h)?),
+        (None, None) => None,
+    };
+
+    if start_ms.is_none()
+        && let (Some(c), Some(a)) = (&client, &asin)
+        && let Ok(ws) = c.get_whispersync_position(a).await
+        && let Some(pos) = ws.get("position_ms").and_then(|v| v.as_i64())
+        && pos > 0
+    {
+        eprintln!(
+            "Whispersync: resuming {a} at {} ({pos} ms)",
+            ws.get("position_hms")
+                .and_then(|v| v.as_str())
+                .unwrap_or("00:00")
+        );
+        start_ms = Some(pos);
+    }
+
+    let player = AudioPlayerHandle::new();
+    let status = player.play(file, asin.clone(), start_ms, Some(speed), Some(volume))?;
+    eprintln!(
+        "Playing {} (pos={}, speed={}x, vol={})",
+        status.file_path.as_deref().unwrap_or(""),
+        status.position_hms.as_deref().unwrap_or("00:00"),
+        status.speed,
+        status.volume
+    );
+    eprintln!(
+        "Controls (press Enter): [p]ause/resume, [+] +30s, [-] -30s, [s <speed>], [i]nfo, [q]uit"
+    );
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if io::stdin().read_line(&mut line)? == 0 {
+            break;
+        }
+        let cmd = line.trim();
+        match cmd {
+            "q" | "quit" | "exit" => break,
+            "p" | "pause" | "resume" => {
+                let st = player.status()?;
+                let next = if st.state == "paused" {
+                    player.resume()?
+                } else {
+                    player.pause()?
+                };
+                eprintln!(
+                    "State: {} at {}",
+                    next.state,
+                    next.position_hms.as_deref().unwrap_or("00:00")
+                );
+            }
+            "+" => {
+                let st = player.status()?;
+                let next = player.seek(st.position_ms + 30_000)?;
+                eprintln!(
+                    "Seeked to {}",
+                    next.position_hms.as_deref().unwrap_or("00:00")
+                );
+            }
+            "-" => {
+                let st = player.status()?;
+                let next = player.seek((st.position_ms - 30_000).max(0))?;
+                eprintln!(
+                    "Seeked to {}",
+                    next.position_hms.as_deref().unwrap_or("00:00")
+                );
+            }
+            "i" | "info" | "status" => {
+                let st = player.status()?;
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            }
+            s if s.starts_with("s ") => {
+                if let Ok(spd) = s[2..].trim().parse::<f32>() {
+                    let next = player.set_speed(spd)?;
+                    eprintln!("Speed: {}x", next.speed);
+                } else {
+                    eprintln!("Usage: s <speed> (e.g. s 1.25)");
+                }
+            }
+            "" => {}
+            other => eprintln!("Unknown command: '{other}'"),
+        }
+    }
+
+    let final_status = player.stop()?;
+    if let (Some(c), Some(a)) = (&client, &asin) {
+        let req = WhispersyncSyncRequest {
+            asin: a.clone(),
+            position_ms: Some(final_status.position_ms),
+            strategy: "push".to_string(),
+            ..Default::default()
+        };
+        match c.sync_whispersync_position(&req).await {
+            Ok(ws) => eprintln!(
+                "Whispersync synced {a} to {}",
+                ws.get("position_hms")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("00:00")
+            ),
+            Err(e) => eprintln!("Warning: failed to sync Whispersync on exit: {e}"),
+        }
+    }
     Ok(())
 }

@@ -25,8 +25,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::list_profiles_info;
-use crate::client::{AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest};
+use crate::client::{
+    AudibleClient, CatalogQuery, LibraryQuery, WhispersyncSyncRequest, parse_hms_to_ms,
+};
 use crate::error::AudibleError;
+use crate::player::AudioPlayerHandle;
 
 fn to_mcp_err(e: AudibleError) -> McpError {
     McpError::internal_error(e.to_string(), None)
@@ -394,6 +397,92 @@ pub struct BrowseChartParams {
     pub profile: Option<String>,
 }
 
+// --- Bookmark Write & Local DRM-Free Audio Player Parameter Schemas ---
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct CreateBookAnnotationParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// Bookmark/note start position in milliseconds (provide either position_ms or position_hms).
+    pub position_ms: Option<i64>,
+    /// Bookmark/note start position as 'H:MM:SS' or 'MM:SS'.
+    pub position_hms: Option<String>,
+    /// Optional end position in milliseconds (for clips; defaults to start + 30s for clips).
+    pub end_position_ms: Option<i64>,
+    /// Annotation type: 'bookmark' (default), 'note', or 'clip'.
+    pub annotation_type: Option<String>,
+    /// Optional note text.
+    pub text: Option<String>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteBookAnnotationParams {
+    /// Audible product ASIN.
+    pub asin: String,
+    /// Start position in milliseconds of the annotation to delete (provide position_ms or position_hms).
+    pub position_ms: Option<i64>,
+    /// Start position as 'H:MM:SS' or 'MM:SS'.
+    pub position_hms: Option<String>,
+    /// Optional filter: 'bookmark', 'note', or 'clip'.
+    pub annotation_type: Option<String>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlayerPlayParams {
+    /// Path to a local DRM-free audio file (.mp3, .m4a, .m4b, .flac, .wav, .ogg).
+    pub file_path: String,
+    /// Optional Audible ASIN to link with Whispersync position sync.
+    pub asin: Option<String>,
+    /// Optional start position in milliseconds.
+    pub start_ms: Option<i64>,
+    /// Optional start position as 'H:MM:SS' or 'MM:SS'.
+    pub start_hms: Option<String>,
+    /// Optional playback speed multiplier (0.25-4.0, default 1.0).
+    pub speed: Option<f32>,
+    /// Optional volume multiplier (0.0-2.0, default 1.0).
+    pub volume: Option<f32>,
+    /// When true (default) and `asin` is set with no explicit start position, automatically start at Audible's Whispersync position.
+    pub sync_from_whispersync: Option<bool>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct PlayerSyncStopParams {
+    /// When true (default) and an ASIN is attached to the current track, automatically push the current position to Audible Whispersync.
+    pub sync_to_whispersync: Option<bool>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct PlayerSeekParams {
+    /// Target position in milliseconds.
+    pub position_ms: Option<i64>,
+    /// Target position as 'H:MM:SS' or 'MM:SS'.
+    pub position_hms: Option<String>,
+    /// 0-indexed chapter number to jump to (requires an ASIN attached to the current track).
+    pub chapter_index: Option<usize>,
+    /// Optional audible profile name.
+    pub profile: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlayerSpeedParams {
+    /// Playback speed multiplier (0.25-4.0, e.g. 1.25 or 1.5).
+    pub speed: f32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlayerVolumeParams {
+    /// Playback volume multiplier (0.0-2.0, where 1.0 is normal).
+    pub volume: f32,
+}
+
 // --- Lazy Mode Meta-Tool Parameter Schemas ---
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -428,6 +517,8 @@ pub struct AudibleMcpServer {
     fixed_client: Option<Arc<AudibleClient>>,
     /// Lazily populated cache of AudibleClient instances keyed by profile name ("" = default).
     client_cache: Arc<RwLock<HashMap<String, Arc<AudibleClient>>>>,
+    /// Local DRM-free audio player handle (lazy audio device init).
+    player: AudioPlayerHandle,
     /// When true, `tools/list` exposes only 3 lightweight meta-tools (`search_tools`, `describe_tool`, `call_tool`).
     lazy: bool,
 }
@@ -444,6 +535,7 @@ impl AudibleMcpServer {
             tool_router: Self::tool_router(),
             fixed_client: None,
             client_cache: Arc::new(RwLock::new(HashMap::new())),
+            player: AudioPlayerHandle::new(),
             lazy: false,
         }
     }
@@ -453,6 +545,7 @@ impl AudibleMcpServer {
             tool_router: Self::tool_router(),
             fixed_client: Some(Arc::new(client)),
             client_cache: Arc::new(RwLock::new(HashMap::new())),
+            player: AudioPlayerHandle::new(),
             lazy: false,
         }
     }
@@ -605,6 +698,238 @@ impl AudibleMcpServer {
             .await
             .map_err(to_mcp_err)?;
         json_result(res)
+    }
+
+    #[tool(
+        description = "Create a bookmark, note, or clip annotation for an owned Audible book in FionaCDE Sidecar."
+    )]
+    async fn create_book_annotation(
+        &self,
+        Parameters(p): Parameters<CreateBookAnnotationParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let pos_ms = match (p.position_ms, p.position_hms.as_deref()) {
+            (Some(ms), _) => ms,
+            (None, Some(hms)) => parse_hms_to_ms(hms).map_err(to_mcp_err)?,
+            (None, None) => {
+                return Err(to_mcp_err(AudibleError::InvalidInput(
+                    "Provide either position_ms or position_hms".into(),
+                )));
+            }
+        };
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let kind = p.annotation_type.as_deref().unwrap_or("bookmark");
+        let res = client
+            .create_book_annotation(&p.asin, pos_ms, p.end_position_ms, kind, p.text.as_deref())
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    #[tool(
+        description = "Delete a bookmark, note, or clip annotation at a given position from an Audible book in FionaCDE Sidecar."
+    )]
+    async fn delete_book_annotation(
+        &self,
+        Parameters(p): Parameters<DeleteBookAnnotationParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let pos_ms = match (p.position_ms, p.position_hms.as_deref()) {
+            (Some(ms), _) => ms,
+            (None, Some(hms)) => parse_hms_to_ms(hms).map_err(to_mcp_err)?,
+            (None, None) => {
+                return Err(to_mcp_err(AudibleError::InvalidInput(
+                    "Provide either position_ms or position_hms".into(),
+                )));
+            }
+        };
+        let client = self.resolve_client(p.profile.as_deref())?;
+        let res = client
+            .delete_book_annotation(&p.asin, pos_ms, p.annotation_type.as_deref())
+            .await
+            .map_err(to_mcp_err)?;
+        json_result(res)
+    }
+
+    // --- Local DRM-Free Audio Player with Whispersync ---
+
+    #[tool(
+        description = "Play a local DRM-free audio file (.mp3, .m4a, .m4b, .flac, .wav, .ogg) with optional automatic Whispersync start position."
+    )]
+    async fn player_play(
+        &self,
+        Parameters(p): Parameters<PlayerPlayParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let mut start_ms = match (p.start_ms, p.start_hms.as_deref()) {
+            (Some(ms), _) => Some(ms),
+            (None, Some(hms)) => Some(parse_hms_to_ms(hms).map_err(to_mcp_err)?),
+            (None, None) => None,
+        };
+        let mut whispersync_source = None;
+        if start_ms.is_none()
+            && p.sync_from_whispersync.unwrap_or(true)
+            && let Some(ref asin) = p.asin
+        {
+            let client = self.resolve_client(p.profile.as_deref())?;
+            if let Ok(ws) = client.get_whispersync_position(asin).await
+                && let Some(pos) = ws.get("position_ms").and_then(|v| v.as_i64())
+                && pos > 0
+            {
+                start_ms = Some(pos);
+                whispersync_source = Some(ws);
+            }
+        }
+        let status = self
+            .player
+            .play(
+                std::path::PathBuf::from(&p.file_path),
+                p.asin,
+                start_ms,
+                p.speed,
+                p.volume,
+            )
+            .map_err(to_mcp_err)?;
+        json_result(json!({
+            "player": status,
+            "synced_from_whispersync": whispersync_source.is_some(),
+            "whispersync": whispersync_source,
+        }))
+    }
+
+    #[tool(
+        description = "Pause local audio playback and optionally sync the current position back to Audible Whispersync."
+    )]
+    async fn player_pause(
+        &self,
+        Parameters(p): Parameters<PlayerSyncStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let status = self.player.pause().map_err(to_mcp_err)?;
+        let mut synced = None;
+        if p.sync_to_whispersync.unwrap_or(true)
+            && let Some(ref asin) = status.asin
+            && let Ok(client) = self.resolve_client(p.profile.as_deref())
+        {
+            let req = WhispersyncSyncRequest {
+                asin: asin.clone(),
+                position_ms: Some(status.position_ms),
+                strategy: "push".to_string(),
+                ..Default::default()
+            };
+            if let Ok(ws) = client.sync_whispersync_position(&req).await {
+                synced = Some(ws);
+            }
+        }
+        json_result(json!({
+            "player": status,
+            "synced_to_whispersync": synced.is_some(),
+            "whispersync": synced,
+        }))
+    }
+
+    #[tool(description = "Resume paused local audio playback.")]
+    async fn player_resume(&self) -> Result<CallToolResult, McpError> {
+        let status = self.player.resume().map_err(to_mcp_err)?;
+        json_result(json!({ "player": status }))
+    }
+
+    #[tool(
+        description = "Stop local audio playback and optionally push the final position back to Audible Whispersync."
+    )]
+    async fn player_stop(
+        &self,
+        Parameters(p): Parameters<PlayerSyncStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let status = self.player.stop().map_err(to_mcp_err)?;
+        let mut synced = None;
+        if p.sync_to_whispersync.unwrap_or(true)
+            && let Some(ref asin) = status.asin
+            && let Ok(client) = self.resolve_client(p.profile.as_deref())
+        {
+            let req = WhispersyncSyncRequest {
+                asin: asin.clone(),
+                position_ms: Some(status.position_ms),
+                strategy: "push".to_string(),
+                ..Default::default()
+            };
+            if let Ok(ws) = client.sync_whispersync_position(&req).await {
+                synced = Some(ws);
+            }
+        }
+        json_result(json!({
+            "player": status,
+            "synced_to_whispersync": synced.is_some(),
+            "whispersync": synced,
+        }))
+    }
+
+    #[tool(
+        description = "Seek the local audio player by position_ms, position_hms ('1:23:45'), or 0-indexed chapter_index (when an ASIN is attached)."
+    )]
+    async fn player_seek(
+        &self,
+        Parameters(p): Parameters<PlayerSeekParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let target_ms = if let Some(ms) = p.position_ms {
+            ms
+        } else if let Some(ref hms) = p.position_hms {
+            parse_hms_to_ms(hms).map_err(to_mcp_err)?
+        } else if let Some(ch_idx) = p.chapter_index {
+            let cur = self.player.status().map_err(to_mcp_err)?;
+            let asin = cur.asin.ok_or_else(|| {
+                to_mcp_err(AudibleError::InvalidInput(
+                    "Seeking by chapter_index requires an ASIN attached to the current playback session".into(),
+                ))
+            })?;
+            let client = self.resolve_client(p.profile.as_deref())?;
+            let ch_data = client.get_book_chapters(&asin).await.map_err(to_mcp_err)?;
+            let chapters = ch_data
+                .get("chapters")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    to_mcp_err(AudibleError::InvalidInput(
+                        "No chapters found for this ASIN".into(),
+                    ))
+                })?;
+            let ch = chapters.get(ch_idx).ok_or_else(|| {
+                to_mcp_err(AudibleError::InvalidInput(format!(
+                    "chapter_index {ch_idx} out of range ({} chapters)",
+                    chapters.len()
+                )))
+            })?;
+            ch.get("start_offset_ms")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        } else {
+            return Err(to_mcp_err(AudibleError::InvalidInput(
+                "Provide one of position_ms, position_hms, or chapter_index".into(),
+            )));
+        };
+        let status = self.player.seek(target_ms).map_err(to_mcp_err)?;
+        json_result(json!({ "player": status }))
+    }
+
+    #[tool(description = "Set local audio playback speed (0.25 to 4.0, e.g. 1.25).")]
+    async fn player_set_speed(
+        &self,
+        Parameters(p): Parameters<PlayerSpeedParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let status = self.player.set_speed(p.speed).map_err(to_mcp_err)?;
+        json_result(json!({ "player": status }))
+    }
+
+    #[tool(description = "Set local audio playback volume (0.0 to 2.0, where 1.0 is normal).")]
+    async fn player_set_volume(
+        &self,
+        Parameters(p): Parameters<PlayerVolumeParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let status = self.player.set_volume(p.volume).map_err(to_mcp_err)?;
+        json_result(json!({ "player": status }))
+    }
+
+    #[tool(
+        description = "Get current local audio player state, position, duration, speed, volume, and linked ASIN."
+    )]
+    async fn player_status(&self) -> Result<CallToolResult, McpError> {
+        let status = self.player.status().map_err(to_mcp_err)?;
+        json_result(json!({ "player": status }))
     }
 
     #[tool(description = "Mark an Audible book in your library as finished or unfinished.")]

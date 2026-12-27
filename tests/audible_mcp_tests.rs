@@ -14,6 +14,7 @@ use audible_mcp::crypto::{
     load_rsa_private_key, sign_request_at,
 };
 use audible_mcp::locale::Locale;
+use audible_mcp::player::{AudioPlayerHandle, validate_drm_free_audio_path};
 use audible_mcp::server::{AudibleMcpServer, build_http_router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -397,13 +398,13 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
 
     let client = ().serve(client_io).await.expect("connect MCP client");
 
-    // 1. Verify all 49 tools are exposed in eager mode
+    // 1. Verify all 59 tools are exposed in eager mode
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         tool_names.len(),
-        49,
-        "expected 49 tools, got {}: {:?}",
+        59,
+        "expected 59 tools, got {}: {:?}",
         tool_names.len(),
         tool_names
     );
@@ -421,6 +422,8 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "get_book_details",
         "get_book_chapters",
         "get_book_annotations",
+        "create_book_annotation",
+        "delete_book_annotation",
         "get_podcast_episodes",
         "get_companion_pdf",
         "get_content_license",
@@ -433,6 +436,14 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
         "export_annotations_markdown",
         "download_companion_pdf",
         "download_cover",
+        "player_play",
+        "player_pause",
+        "player_resume",
+        "player_stop",
+        "player_seek",
+        "player_set_speed",
+        "player_set_volume",
+        "player_status",
         "get_listening_history",
         "get_last_positions",
         "get_listening_stats",
@@ -909,7 +920,7 @@ async fn test_mcp_lazy_mode_meta_tools_and_zero_startup_io() {
         .expect("search_tools");
     let search_json: Value =
         serde_json::from_str(search_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(search_json["total_tools"], 49);
+    assert_eq!(search_json["total_tools"], 59);
     assert!(
         search_json["tools"]
             .as_array()
@@ -1250,4 +1261,107 @@ async fn test_whispersync_get_sync_batch_markdown_and_non_drm_downloads() {
         std::fs::read(&cover_path).unwrap(),
         vec![0xFF, 0xD8, 0xFF, 0xE0]
     );
+}
+
+#[tokio::test]
+async fn test_sidecar_create_and_delete_book_annotations() {
+    let mock_server = MockServer::start().await;
+    let (_, pem) = generate_test_rsa_pem();
+    let auth = make_test_authenticator(&pem);
+    let client = AudibleClient::from_authenticator(auth, None)
+        .expect("client")
+        .with_base_urls(mock_server.uri(), format!("{}/sidecar", mock_server.uri()));
+
+    // GET existing sidecar annotations
+    Mock::given(method("GET"))
+        .and(path("/sidecar"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "payload": {
+                "records": [
+                    {
+                        "type": "audible.bookmark",
+                        "startPosition": "60000"
+                    },
+                    {
+                        "type": "audible.note",
+                        "startPosition": "120000",
+                        "text": "Existing note"
+                    }
+                ]
+            }
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // POST updated sidecar annotations
+    Mock::given(method("POST"))
+        .and(path("/sidecar"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "Synced"
+        })))
+        .mount(&mock_server)
+        .await;
+
+    // Create a new note at 240_000 ms (04:00)
+    let created = client
+        .create_book_annotation("B001", 240_000, None, "note", Some("Great chapter!"))
+        .await
+        .unwrap();
+    assert_eq!(created["created"]["type"], "audible.note");
+    assert_eq!(created["created"]["start_position_ms"], 240_000);
+    assert_eq!(created["created"]["start_hms"], "04:00");
+    assert_eq!(created["created"]["text"], "Great chapter!");
+    assert_eq!(created["total_annotations"], 3);
+
+    // Delete the existing bookmark at 60_000 ms
+    let deleted = client
+        .delete_book_annotation("B001", 60_000, Some("bookmark"))
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted_count"], 1);
+    assert_eq!(deleted["remaining_annotations"], 1);
+
+    // Deleting a non-existent position returns an error
+    assert!(
+        client
+            .delete_book_annotation("B001", 999_999, None)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn test_local_player_path_validation_and_idle_status() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Missing file rejected
+    assert!(validate_drm_free_audio_path(&dir.path().join("missing.mp3")).is_err());
+
+    // DRM-protected Audible files rejected
+    let aax = dir.path().join("book.aax");
+    std::fs::write(&aax, b"fake").unwrap();
+    let err = validate_drm_free_audio_path(&aax).unwrap_err().to_string();
+    assert!(err.contains("DRM-protected"), "unexpected error: {err}");
+
+    let aaxc = dir.path().join("book.aaxc");
+    std::fs::write(&aaxc, b"fake").unwrap();
+    assert!(validate_drm_free_audio_path(&aaxc).is_err());
+
+    // Unsupported extension rejected
+    let txt = dir.path().join("notes.txt");
+    std::fs::write(&txt, b"hello").unwrap();
+    assert!(validate_drm_free_audio_path(&txt).is_err());
+
+    // Standard DRM-free extensions accepted
+    for ext in ["mp3", "m4a", "m4b", "flac", "wav", "ogg"] {
+        let f = dir.path().join(format!("sample.{ext}"));
+        std::fs::write(&f, b"data").unwrap();
+        assert!(validate_drm_free_audio_path(&f).is_ok());
+    }
+
+    // Idle status requires zero audio hardware initialization
+    let player = AudioPlayerHandle::new();
+    let status = player.status().unwrap();
+    assert_eq!(status.state, "idle");
+    assert_eq!(status.position_ms, 0);
 }

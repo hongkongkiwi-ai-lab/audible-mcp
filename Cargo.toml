@@ -4,9 +4,15 @@ version = "0.1.0"
 edition = "2024"
 description = "Pure-Rust Model Context Protocol (MCP) server and client library for Audible"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/hongkongkiwi-ai-lab/audible-mcp"
+homepage = "https://github.com/hongkongkiwi-ai-lab/audible-mcp"
 keywords = ["audible", "mcp", "audiobooks", "model-context-protocol"]
 categories = ["command-line-utilities", "api-bindings"]
+
+[features]
+default = ["audio-player"]
+audio-player = ["dep:rodio"]
 
 [lib]
 name = "audible_mcp"
@@ -53,6 +59,9 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Pure-Rust local DRM-free audio playback (MP3, M4A/M4B, FLAC, WAV, OGG)
+rodio = { version = "0.23", optional = true, default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
 
 [dev-dependencies]
 tempfile = "3"
