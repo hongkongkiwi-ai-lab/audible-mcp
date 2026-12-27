@@ -325,3 +325,9 @@ cargo test --all-targets
 ## License
 
 MIT
+
+## Compact MCP responses
+
+`search_catalog` support `compact: true` for summary fields or `fields` for an explicit list of top-level item keys. Explicit fields take precedence. Successful responses expose the same JSON as text and `structuredContent`.
+
+Search accepts `limit` and `cursor`. Reuse `next_cursor` from the previous response with the same search parameters. Results can change between requests. The cursor is a zero-based page token. Keep the same limit across pages. The new limit and cursor options override num_results and page. Use the full catalog when connecting to BeaconGW.

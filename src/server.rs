@@ -59,6 +59,58 @@ fn to_mcp_err(e: AudibleError) -> McpError {
     }
 }
 
+fn catalog_schema() -> Value {
+    json!({"type":"object","required":["items"],"properties":{
+        "items":{"type":"array","items":{"type":"object"}},
+        "next_cursor":{"type":"string"},"total_results":{"type":"integer"},
+        "page":{"type":"integer"},"returned":{"type":"integer"}
+    }})
+}
+
+fn describe_catalog(mut tool: Tool) -> Tool {
+    if tool.name == "search_catalog" {
+        tool.output_schema = Some(Arc::new(catalog_schema().as_object().unwrap().clone()));
+    }
+    tool
+}
+
+fn project_catalog(
+    result: &mut Value,
+    compact: bool,
+    fields: Option<&[String]>,
+    page: usize,
+    size: usize,
+) {
+    if let Some(items) = result["items"].as_array_mut() {
+        for item in items {
+            if let Some(obj) = item.as_object_mut() {
+                obj.retain(|k, _| match fields {
+                    Some(keys) => keys.contains(k),
+                    None => {
+                        !compact
+                            || matches!(
+                                k.as_str(),
+                                "asin" | "title" | "authors" | "runtime_length_min"
+                            )
+                    }
+                });
+            }
+        }
+    }
+    if result["total_results"].as_u64().unwrap_or(0) > ((page + 1) * size) as u64 {
+        result["next_cursor"] = json!((page + 1).to_string());
+    }
+}
+
+#[test]
+fn compact_catalog_pages() {
+    let mut response =
+        json!({"items":[{"asin":"1","title":"Book","extra":true}],"total_results":2});
+    project_catalog(&mut response, true, None, 0, 1);
+    assert_eq!(response["items"], json!([{"asin":"1","title":"Book"}]));
+    assert_eq!(response["next_cursor"], "1");
+}
+
 fn json_result(val: Value) -> Result<CallToolResult, McpError> {
     let text = serde_json::to_string_pretty(&val)
         .map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -229,6 +281,15 @@ pub struct GetListeningStatsParams {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct SearchCatalogParams {
+    /// Keep only ASIN, title, authors and runtime.
+    #[serde(default)]
+    pub compact: bool,
+    /// Top-level item keys to retain. Overrides compact.
+    pub fields: Option<Vec<String>>,
+    /// Page size (1-50). Overrides num_results.
+    pub limit: Option<usize>,
+    /// Next page returned by the previous search. Overrides page.
+    pub cursor: Option<String>,
     /// General search query.
     pub keywords: Option<String>,
     /// Filter by title.
@@ -1699,6 +1760,30 @@ impl AudibleMcpServer {
         &self,
         Parameters(p): Parameters<SearchCatalogParams>,
     ) -> Result<CallToolResult, McpError> {
+        let page = p
+            .cursor
+            .as_deref()
+            .map(str::parse::<usize>)
+            .transpose()
+            .map_err(|_| McpError::invalid_params("Invalid cursor", None))?
+            .unwrap_or(p.page);
+        let size = p
+            .limit
+            .unwrap_or_else(|| p.num_results.unwrap_or(20).clamp(1, 50));
+        if !(1..=50).contains(&size)
+            || page
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(size))
+                .is_none()
+        {
+            return Err(McpError::invalid_params("Invalid page or limit", None));
+        }
+        if p.fields
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > 32 || v.iter().any(String::is_empty))
+        {
+            return Err(McpError::invalid_params("Invalid fields", None));
+        }
         let client = self.resolve_client(p.profile.as_deref())?;
         let q = CatalogQuery {
             keywords: p.keywords,
@@ -1707,11 +1792,14 @@ impl AudibleMcpServer {
             narrator: p.narrator,
             category_id: p.category_id,
             sort_by: p.sort_by.unwrap_or_else(|| "Relevance".into()),
-            num_results: p.num_results.unwrap_or(20),
-            page: p.page,
+            num_results: size,
+            page,
         };
-        let res = client.search_catalog(&q).await.map_err(to_mcp_err)?;
-        json_result(res)
+        let mut res = client.search_catalog(&q).await.map_err(to_mcp_err)?;
+        project_catalog(&mut res, p.compact, p.fields.as_deref(), page, size);
+        let mut result = CallToolResult::success(vec![ContentBlock::text(res.to_string())]);
+        result.structured_content = Some(res);
+        Ok(result)
     }
 
     #[tool(
@@ -2387,7 +2475,13 @@ impl ServerHandler for AudibleMcpServer {
         if self.lazy {
             Ok(ListToolsResult::with_all_items(Self::lazy_meta_tools()))
         } else {
-            Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+            Ok(ListToolsResult::with_all_items(
+                self.tool_router
+                    .list_all()
+                    .into_iter()
+                    .map(describe_catalog)
+                    .collect(),
+            ))
         }
     }
 
@@ -2397,7 +2491,7 @@ impl ServerHandler for AudibleMcpServer {
         {
             return Some(meta);
         }
-        self.tool_router.get(name).cloned()
+        self.tool_router.get(name).cloned().map(describe_catalog)
     }
 
     async fn call_tool(
@@ -2481,12 +2575,16 @@ impl ServerHandler for AudibleMcpServer {
                             None,
                         )
                     })?;
-                    let res = json_result(json!({
+                    let mut detail = json!({
                         "name": tool.name,
                         "description": tool.description,
                         "annotations": tool.annotations,
                         "input_schema": tool.schema_as_json_value(),
-                    }))?;
+                    });
+                    if tool.name == "search_catalog" {
+                        detail["output_schema"] = catalog_schema();
+                    }
+                    let res = json_result(detail)?;
                     return Ok(res.into());
                 }
                 "call_tool" => {
