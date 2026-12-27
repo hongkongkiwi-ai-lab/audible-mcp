@@ -1,3 +1,4 @@
+import { version } from "../package.json";
 import type { AuthRequest } from "@cloudflare/workers-oauth-provider";
 import { Hono } from "hono";
 import { createRemoteJWKSet, jwtVerify } from "jose";
@@ -113,6 +114,7 @@ app.get("/", (c) => {
   return c.json({
     service: "audible-mcp",
     status: "ok",
+    version,
     mcp_endpoint: `${origin}/mcp`,
     oauth_metadata: `${origin}/.well-known/oauth-authorization-server`,
     oauth_callback: `${origin}/callback`,
@@ -125,6 +127,7 @@ app.get("/", (c) => {
 app.get("/health", (c) => {
   return c.json({
     status: "ok",
+    version,
     cloudflare_access_oidc_configured: isAccessConfigured(c.env),
     audible_auth_configured: Boolean(c.env.AUDIBLE_AUTH_JSON),
   });
