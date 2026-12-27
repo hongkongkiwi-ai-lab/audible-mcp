@@ -1403,20 +1403,12 @@ impl AudibleClient {
             let sync_status = pos.and_then(|p| p.get("status")).cloned();
 
             match st.as_str() {
-                "in_progress" => {
-                    if is_fin || (pct <= 0.0 && pos_ms <= 0) {
-                        continue;
-                    }
-                }
-                "finished" => {
-                    if !is_fin {
-                        continue;
-                    }
-                }
-                "started" | "listened" => {
-                    if !is_fin && pct <= 0.0 && pos_ms <= 0 && last_updated.is_empty() {
-                        continue;
-                    }
+                "in_progress" if is_fin || (pct <= 0.0 && pos_ms <= 0) => continue,
+                "finished" if !is_fin => continue,
+                "started" | "listened"
+                    if !is_fin && pct <= 0.0 && pos_ms <= 0 && last_updated.is_empty() =>
+                {
+                    continue;
                 }
                 _ => {}
             }

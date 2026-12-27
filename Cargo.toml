@@ -6,7 +6,6 @@ description = "Pure-Rust Model Context Protocol (MCP) server and client library 
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/hongkongkiwi-ai-lab/audible-mcp"
-homepage = "https://github.com/hongkongkiwi-ai-lab/audible-mcp"
 keywords = ["audible", "mcp", "audiobooks", "model-context-protocol"]
 categories = ["command-line-utilities", "api-bindings"]
 
