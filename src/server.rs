@@ -1791,7 +1791,8 @@ impl ServerHandler for AudibleMcpServer {
 }
 
 /// Build an Axum HTTP router exposing Streamable HTTP MCP at `/mcp` and health checks at `/health`.
-/// If `bearer_token` is `Some(token)`, all `/mcp` requests must include `Authorization: Bearer <token>`.
+/// If `bearer_token` is `Some(token)`, all `/mcp` requests must include either
+/// `Authorization: Bearer <token>` or `X-API-Key: <token>`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn build_http_router(server: AudibleMcpServer, bearer_token: Option<String>) -> Router {
     let lazy = server.is_lazy();
@@ -1808,20 +1809,26 @@ pub fn build_http_router(server: AudibleMcpServer, bearer_token: Option<String>)
             move |req: Request<Body>, next: Next| {
                 let expected = Arc::clone(&expected);
                 async move {
-                    let authorized = req
+                    let bearer_ok = req
                         .headers()
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.strip_prefix("Bearer "))
                         .map(|tok| tok == expected.as_str())
                         .unwrap_or(false);
-                    if authorized {
+                    let api_key_ok = req
+                        .headers()
+                        .get("x-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|tok| tok == expected.as_str())
+                        .unwrap_or(false);
+                    if bearer_ok || api_key_ok {
                         next.run(req).await
                     } else {
                         (
                             StatusCode::UNAUTHORIZED,
                             axum::Json(
-                                json!({ "error": "Unauthorized: invalid or missing Bearer token" }),
+                                json!({ "error": "Unauthorized: invalid or missing API key / Bearer token" }),
                             ),
                         )
                             .into_response()

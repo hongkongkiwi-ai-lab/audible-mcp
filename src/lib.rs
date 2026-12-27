@@ -4,6 +4,8 @@ pub mod crypto;
 pub mod error;
 pub mod locale;
 pub mod player;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod proxy;
 pub mod server;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
