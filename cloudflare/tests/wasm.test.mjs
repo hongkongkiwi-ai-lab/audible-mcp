@@ -34,3 +34,40 @@ test("Amazon login binds the redirect to the selected marketplace", async () => 
   await assert.rejects(finish_login(state, "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=test"));
   await assert.rejects(finish_login(state, "https://www.amazon.co.uk/ap/maplanding"));
 });
+
+test("US and UK profiles route independently in eager, lazy and batched calls", async t => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const device_private_key = privateKey.export({type:"pkcs1",format:"pem"});
+  const worker_profiles = ["us","uk","family-us"].map(name => ({
+    name, auth: JSON.stringify({ device_private_key, adp_token:"secret-"+name, locale_code:name==="uk"?"uk":"us" })
+  }));
+  const hits = [];
+  t.mock.method(globalThis, "fetch", async req => {
+    hits.push([new URL(req.url).host,req.headers.get("x-adp-token")]);
+    return Object.defineProperty(Response.json({items:[]}),"url",{value:req.url});
+  });
+  for (const lazy of [false,true]) {
+    const primary_profile = lazy ? "uk" : "us";
+    const call = (id,name,args) => ({jsonrpc:"2.0",id,method:"tools/call",params: lazy
+      ? {name:"call_tool",arguments:{name,arguments:args}} : {name,arguments:args}});
+    const raw = (id,args) => call(id,"audible_api_request",{path:"library",...args});
+    const batch = [call(1,"list_profiles",{}),raw(2,{}),raw(3,{profile:"uk"}),raw(4,{profile:"family-us"}),
+      raw(5,{profile:"missing"}),raw(6,{path:"checkout"}),raw(7,{method:"POST"}),
+      raw(8,{params:{_method:"POST"}}),raw(9,{path:"library?purchase=true"}),raw(10,{path:"%63heckout"}),
+      {jsonrpc:"2.0",id:11,method:"resources/read",params:{uri:"audible://profiles"}}];
+    const out = JSON.parse(await handle_mcp_request(JSON.stringify(batch),
+      JSON.stringify({primary_profile,worker_profiles}),undefined,undefined,lazy));
+    assert.equal(out.length,11);
+    const info = JSON.parse(out[0].result.content[0].text);
+    assert.equal(info.primary_profile,primary_profile);
+    assert.deepEqual(info.profiles.map(p=>p.country_code),["us","uk","us"]);
+    assert.deepEqual(JSON.parse(out[10].result.contents[0].text),info);
+    assert.doesNotMatch(JSON.stringify(out), /secret-|PRIVATE KEY/);
+    for(const reply of out.slice(4,10)) assert.equal(reply.error?.code,-32602,JSON.stringify(reply));
+    assert.deepEqual(hits.splice(0), [
+      [lazy?"api.audible.co.uk":"api.audible.com","secret-"+primary_profile],
+      ["api.audible.co.uk","secret-uk"],["api.audible.com","secret-family-us"]
+    ]);
+  }
+});

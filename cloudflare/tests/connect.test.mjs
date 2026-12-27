@@ -1,10 +1,11 @@
+import { storage } from "./storage.mjs";
 import { registerHooks } from "node:module";
 import { generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { seal } from "../src/seal.ts";
-import { readAccount } from "../src/account.ts";
+import { readAccounts } from "../src/account.ts";
 
 // Load the same generated modules as Wrangler with a local WebAssembly.Module.
 registerHooks({
@@ -25,12 +26,9 @@ registerHooks({
 const { accessHandler } = await import("../src/access-handler.ts");
 
 test("protected form links an Amazon device to one identity and disconnects it", async (t) => {
-  const rows = new Map();
-  const env = { COOKIE_ENCRYPTION_KEY: "test", OAUTH_KV: {
-    get: k => rows.get(k), put: (k,v) => rows.set(k,v), delete: k => rows.delete(k)
-  }};
+  const env = storage();
   const origin = "https://example.org";
-  const session = { props: { sub: "alice", email: "alice@example.org" }, exp: Date.now()+60000, nonce: "first" };
+  const session = { props: { sub: "alice", email: "alice@example.org" }, exp: Date.now()+60000, nonce: "first", revision: 0 };
   let cookie = "__Host-audible_mcp_oauth_state=" + await seal(session, "test", "account");
   let nonce = session.nonce;
   const post = async (action, extra = {}, from = origin) => {
@@ -51,7 +49,7 @@ test("protected form links an Amazon device to one identity and disconnects it",
   assert.doesNotMatch(start.html, /code_verifier/);
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   t.mock.method(globalThis, "fetch", async (req) => {
-    assert.equal(req.url, "https://api.amazon.com/auth/register");
+    assert.match(req.url, /^https:\/\/api\.amazon\.(com|co\.uk)\/auth\/register$/);
     const body = await req.json();
     assert.equal(body.auth_data.authorization_code, "fixture");
     assert.ok(body.auth_data.code_verifier);
@@ -63,10 +61,22 @@ test("protected form links an Amazon device to one identity and disconnects it",
   const finish = await post("finish", { redirect: "https://www.amazon.com/ap/maplanding?openid.oa2.authorization_code=fixture" });
   assert.match(finish.html, /Audible connected/);
   assert.doesNotMatch(finish.html, /device-secret|PRIVATE KEY/);
-  assert.equal(JSON.parse(await readAccount(env, "alice")).adp_token, "device-secret");
-  assert.equal(await readAccount(env, "bob"), null);
-  assert.equal((await post("disconnect")).status, 200);
-  assert.equal(await readAccount(env, "alice"), null);
+  assert.match(start.html, /Page Not Found/);
+  const accounts = () => readAccounts(env, "alice");
+  assert.equal(JSON.parse((await accounts()).worker_profiles[0].auth).adp_token, "device-secret");
+  assert.equal((await readAccounts(env,"bob")).worker_profiles.length,0);
+  assert.match((await post("start", {market:"uk",profile:"US"})).html,/name is taken/);
+  assert.match((await post("start", {market:"uk"})).html,/www.amazon.co.uk/);
+  const linked = await post("finish", {redirect:"https://www.amazon.co.uk/ap/maplanding?openid.oa2.authorization_code=fixture"});
+  assert.match(linked.html,/Disconnect uk/);
+  assert.equal((await accounts()).primary_profile,"us");
+  assert.equal((await post("disconnect:us")).status,400);
+  assert.equal((await post("primary:uk")).status,200);
+  assert.equal((await accounts()).primary_profile,"uk");
+  assert.equal((await post("disconnect:us")).status,200);
+  assert.deepEqual((await accounts()).worker_profiles.map(p=>p.name),["uk"]);
+  assert.equal((await post("disconnect:uk")).status,200);
+  assert.equal((await accounts()).worker_profiles.length,0);
 });
 
 test("Google starts with the app callback and does not use the old provider", async () => {
@@ -87,7 +97,7 @@ test("Google callback exchanges the code without following redirects and verifie
   const { SignJWT, exportJWK } = await import("jose");
   const env = { AUTH_PROVIDER: "google", COOKIE_ENCRYPTION_KEY: "test",
     GOOGLE_CLIENT_ID: "fixture", GOOGLE_CLIENT_SECRET: "test-secret", GOOGLE_ALLOWED_EMAIL: "owner@example.org",
-    OAUTH_KV: { get: async () => null } };
+    ...storage() };
   const start = await accessHandler.request("https://example.org/connect", {}, env);
   const cookie = start.headers.get("set-cookie").split(";")[0];
   const state = new URL(start.headers.get("location")).searchParams.get("state");

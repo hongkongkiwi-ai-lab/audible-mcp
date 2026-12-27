@@ -156,6 +156,23 @@ fn test_config_toml_profile_save_and_resolve() {
     assert_eq!(resolved.profile.as_deref(), Some("work"));
     assert_eq!(resolved.locale.as_deref(), Some("uk"));
     assert_eq!(resolved.auth_file, auth_path);
+    let us = dir.path().join("audible.json");
+    auth.save_to_file(&us, None).unwrap();
+    save_profile_to_config(dir.path(), "personal", &us, "us", false).unwrap();
+    assert_eq!(
+        resolve_auth_config(Some("personal"))
+            .unwrap()
+            .locale
+            .as_deref(),
+        Some("us")
+    );
+    assert_eq!(
+        resolve_auth_config(None).unwrap().profile.as_deref(),
+        Some("work")
+    );
+    std::fs::remove_file(cfg_path).unwrap();
+    assert!(resolve_auth_config(Some("unknown")).is_err());
+    assert_eq!(resolve_auth_config(None).unwrap().auth_file, us);
 }
 
 #[test]
@@ -867,14 +884,24 @@ async fn test_extended_audible_api_endpoints_with_wiremock() {
             .is_err(),
         "purchasing POST raw_api_request must fail when purchasing is disabled by default"
     );
-    let purchasing_client = client.clone().with_purchasing_enabled(true);
-    assert_eq!(
-        purchasing_client
-            .add_to_library("B001", false)
+    assert!(!client.purchasing_enabled());
+    assert!(
+        client
+            .raw_api_request("unlisted", "POST", None, None)
             .await
-            .unwrap()["added"],
-        true
+            .is_err()
     );
+    #[cfg(feature = "purchasing")]
+    {
+        let purchasing_client = client.clone().with_purchasing_enabled(true);
+        assert_eq!(
+            purchasing_client
+                .add_to_library("B001", false)
+                .await
+                .unwrap()["added"],
+            true
+        );
+    }
     assert_eq!(
         client.remove_from_library("B001").await.unwrap()["removed"],
         true

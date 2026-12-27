@@ -8,6 +8,10 @@
   "observability": {
     "enabled": true
   },
+  "durable_objects": {
+    "bindings": [{ "name": "PROFILES", "class_name": "ProfileStore" }]
+  },
+  "migrations": [{ "tag": "profiles-v1", "new_sqlite_classes": ["ProfileStore"] }],
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",

@@ -2,7 +2,7 @@ import { acceptsIdentity, identity } from "./identity.ts";
 import { bodyLimit } from "hono/body-limit";
 import { html } from "hono/html";
 import type { Context } from "hono";
-import { readAccount, saveAccount } from "./account";
+import { readAccounts, saveAccounts, marketplace } from "./account";
 import { ensureWasm, begin_login, finish_login } from "./runtime";
 import { base64UrlEncode, getCookie, open, seal, sha256Base64Url } from "./seal";
 import { version } from "../package.json";
@@ -223,6 +223,8 @@ interface AccountSession {
   request?: AuthRequest;
   exp: number;
   login?: string;
+  profile?: string;
+  revision?: number;
   nonce?: string;
 }
 
@@ -240,10 +242,15 @@ function setSession(c: AppContext, value: string) {
 async function showAccount(c: AppContext, session: AccountSession, notice = "") {
   const { props, request, login } = session;
   const shared = Boolean(c.env.AUDIBLE_AUTH_JSON);
-  const connected = shared || Boolean(await readAccount(c.env, props.sub));
+  const accounts = shared ? null : await readAccounts(c.env, props.sub);
+  const profiles = accounts?.worker_profiles ?? [];
+  const connected = shared || profiles.length > 0;
+  session.revision = accounts?.revision;
   const client = request ? await c.env.OAUTH_PROVIDER.lookupClient(request.clientId) : null;
   session.nonce = base64UrlEncode(crypto.getRandomValues(new Uint8Array(24)));
-  const token = await seal(session, c.env.COOKIE_ENCRYPTION_KEY, "account");
+  // The Amazon URL is rendered once. Keep only its PKCE state in the cookie.
+  const compact = login ? JSON.stringify({ ...JSON.parse(login), oauth_url: "" }) : undefined;
+  const token = await seal({ ...session, login: compact }, c.env.COOKIE_ENCRYPTION_KEY, "account");
   if (token.length > 3900) return c.text("Authorization request too large", 400);
   setSession(c, token);
   c.header("Cache-Control", "no-store");
@@ -258,25 +265,44 @@ async function showAccount(c: AppContext, session: AccountSession, notice = "") 
   input,button,select,a{font:inherit;padding:.65rem;border-radius:8px}
   input{width:100%;box-sizing:border-box}button,a{display:inline-block;background:#ffb545;color:#192b36;border:0;font-weight:600;cursor:pointer;margin:.5rem 0}
   p{overflow-wrap:anywhere}small{color:#46606e}button.secondary{background:#eee}
+  .profile{border-top:1px solid #ddd;padding:.8rem 0}.profile button{font-size:.9rem;margin-right:.4rem}
+  .profile strong{overflow-wrap:anywhere}label{display:block;margin:.6rem 0}code{overflow-wrap:anywhere}
   </style></head><body><main><small>Audible MCP · ${props.email}</small>
-  <h1>${connected ? "Audible connected" : "Connect Audible"}</h1>
+  <h1>${login ? "Link " + session.profile : connected ? "Audible connected" : "Connect Audible"}</h1>
   ${notice && html`<p role="status">${notice}</p>`}
-  ${request ? html`<p><strong>${client?.clientName || request.clientId}</strong> requests access to your library, notes and account tools, including changes to listening progress and collections.</p>
+  ${request ? html`<p><strong>${client?.clientName || request.clientId}</strong> requests access to all current and future linked profiles, including library, notes and changes to progress and collections. Purchases are disabled.</p>
   <p>Only approve a client you trust. Its redirect address is <strong>${request.redirectUri}</strong>.</p>` : ""}
   <form method="post" action="/connect" autocomplete="off">
   <input type="hidden" name="nonce" value="${session.nonce}">
-  ${connected ? html`
-    ${request ? html`<button name="action" value="allow">Allow access</button>` : html`<p>Connect your MCP client to <code>${new URL(c.req.url).origin}/mcp</code> with this same sign-in identity.</p>`}
-    ${shared ? "This account is managed by the server owner." : html`<p>Disconnecting removes the stored credentials. Changes may take a minute to reach every location.</p><button class="secondary" name="action" value="disconnect">Disconnect Audible</button>`}`
-    : login ? html`
-    <p>1. Sign in on Amazon in a new tab. Keep this page open.</p>
+  ${login ? html`
+    <p>1. Sign in on Amazon in a new tab for the ${JSON.parse(login).locale.country_code.toUpperCase()} marketplace. Keep this page open.</p>
+    <p><strong>“Page Not Found” is expected after sign-in.</strong> The page may also be blank. The address bar contains the code you need.</p>
     <a href="${JSON.parse(login).oauth_url}" target="_blank" rel="noreferrer noopener">Sign in on Amazon</a>
-    <p>2. Copy the entire final address from Amazon’s address bar, even if the page looks blank. Paste it only here within ten minutes.</p>
+    <p>2. Copy the entire final Amazon address with <code>/ap/maplanding</code> and <code>openid.oa2.authorization_code</code>. Paste it only here within ten minutes.</p>
     <label>Amazon redirect URL<input name="redirect" type="password" autocomplete="off" required maxlength="16384"></label>
-    <button name="action" value="finish">Connect Audible</button>`
-    : html`<p>Choose the marketplace where you bought your books. Your Amazon password stays on Amazon. This Worker stores encrypted device credentials for your sign-in identity.</p>
-    <label>Marketplace <select name="market">${markets.map(m => html`<option value="${m}">${m.toUpperCase()}</option>`)}</select></label>
-    <button name="action" value="start">Continue</button>`}
+    <button name="action" value="finish">Connect Audible</button>
+    <button class="secondary" name="action" value="back" formnovalidate>Back</button>` : html`
+    ${connected && request ? html`<button name="action" value="allow">Allow access to all profiles</button>` : ""}
+    ${connected && !request ? html`<p>Connect your MCP client to <code>${new URL(c.req.url).origin}/mcp</code> with this same sign-in identity.</p>` : ""}
+    ${shared ? "This account is managed by the server owner." : html`
+      ${profiles.map(profile => {
+        const primary = profile.name === accounts?.primary_profile;
+        return html`<div class="profile"><strong>${profile.name}</strong> · ${marketplace(profile).toUpperCase()} ${primary ? "· Default" : ""}<br>
+          ${primary ? "" : html`<button name="action" value="primary:${profile.name}">Make default</button>`}
+          ${primary && profiles.length > 1 ? html`<small>Choose another default before disconnecting this profile.</small>` :
+            html`<button class="secondary" name="action" value="disconnect:${profile.name}">Disconnect ${profile.name}</button>`}
+        </div>`;
+      })}
+      ${connected ? html`<p>Use <code>profile</code> in an MCP tool call to override the default. Disconnect removes the saved credentials. Revoke the device separately in Amazon settings.</p><h2>Add another profile</h2>` : ""}
+      </form>
+      <form method="post" action="/connect" autocomplete="off">
+      <input type="hidden" name="nonce" value="${session.nonce}">
+      <p>Choose the marketplace where you bought your books. Device credentials are encrypted for your sign-in identity.</p>
+      <label>Marketplace <select name="market">${markets.map(m => html`<option value="${m}">${m.toUpperCase()}</option>`)}</select></label>
+      <label>Profile name (optional)<input name="profile" maxlength="32" placeholder="Defaults to marketplace, e.g. uk"></label>
+      <small>Use a unique name such as personal-us for another account in the same region.</small><br>
+      <button name="action" value="start">Continue</button>`}
+    `}
   <button class="secondary" name="action" value="cancel" formnovalidate>Cancel</button>
   </form></main></body></html>`);
 }
@@ -297,36 +323,73 @@ app.post("/connect", bodyLimit({ maxSize: 65536 }), async (c) => {
     setSession(c, "");
     return c.text("Cancelled. You can close this tab.");
   }
-  if (action === "allow" && request && (c.env.AUDIBLE_AUTH_JSON || await readAccount(c.env, props.sub))) {
+  const snapshot = c.env.AUDIBLE_AUTH_JSON ? null : await readAccounts(c.env, props.sub);
+  const stale = () => c.text("Your profiles changed in another tab. Restart sign-in.", 409);
+  if (snapshot && snapshot.revision !== session.revision) return stale();
+  if (action === "allow" && !session.login && request && (!snapshot || snapshot.worker_profiles.length)) {
     const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
-      request, userId: props.sub, scope: request.scope, props, metadata: { label: props.email },
+      request, userId: props.sub, scope: request.scope, props: { ...props, allProfiles: true }, metadata: { label: props.email },
     });
     setSession(c, "");
     return c.redirect(redirectTo, 303);
   }
-  if (c.env.AUDIBLE_AUTH_JSON) return c.text("Server-managed account", 403);
-  if (action === "disconnect") {
-    await saveAccount(c.env, props.sub, null);
-    setSession(c, "");
-    return c.text("Audible disconnected. Remove the device in Amazon settings to revoke it there too.");
+  if (!snapshot) return c.text("Server-managed account", 403);
+  const profiles = snapshot.worker_profiles;
+  if (!session.login && (action?.startsWith("primary:") || action?.startsWith("disconnect:"))) {
+    const name = action.slice(action.indexOf(":") + 1);
+    if (!profiles.some(p => p.name === name)) return stale();
+    if (action.startsWith("primary:")) {
+      snapshot.primary_profile = name;
+    } else {
+      if (profiles.length > 1 && snapshot.primary_profile === name) {
+        return c.text("Select another default first.", 400);
+      }
+      snapshot.worker_profiles = profiles.filter(p => p.name !== name);
+      if (!snapshot.worker_profiles.length) snapshot.primary_profile = "";
+    }
+    if (!await saveAccounts(c.env, props.sub, snapshot)) return stale();
+    return showAccount(c, session, action.startsWith("primary:") ? "Default profile updated." : "Profile disconnected.");
+  }
+  if (action === "back") {
+    delete session.login;
+    delete session.profile;
+    return showAccount(c, session);
   }
   ensureWasm();
   const market = form.get("market") ?? "";
-  if (action === "start" && markets.includes(market)) {
+  if (action === "start" && !session.login && markets.includes(market)) {
+    const name = form.get("profile")?.trim().toLowerCase() || market;
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) {
+      return showAccount(c, session, "Start with a letter or number. Use up to 32 English letters, numbers, hyphens or underscores.");
+    }
+    if (profiles.some(p => p.name === name)) {
+      return showAccount(c, session, "That profile name is taken. Choose another name.");
+    }
+    session.profile = name;
     session.login = begin_login(market);
     session.exp = Date.now() + 600_000;
     return showAccount(c, session);
   }
-  if (action === "finish" && session.login) {
+  if (action === "finish" && session.login && session.profile) {
+    const name = session.profile;
+    if (profiles.some(p => p.name === name)) return stale();
     let auth: string;
     try {
       auth = await finish_login(session.login, form.get("redirect") ?? "");
-    } catch {
-      return showAccount(c, session, "Sign-in failed. Check the marketplace and copy the complete final URL from a fresh Amazon sign-in.");
+    } catch (error) {
+      if (String(error) === "Invalid login response") {
+        // Do not rotate the verifier for a mistyped redirect.
+        return c.text("Check the marketplace and paste the full Amazon Page Not Found address. Go back to try again.", 400);
+      }
+      session.login = begin_login(JSON.parse(session.login).locale.country_code);
+      return showAccount(c, session, "Amazon could not register the device. Please sign in again using the new link below.");
     }
-    await saveAccount(c.env, props.sub, auth);
+    profiles.push({name, auth});
+    if (!snapshot.primary_profile) snapshot.primary_profile = name;
+    if (!await saveAccounts(c.env, props.sub, snapshot)) return stale();
     delete session.login;
-    return showAccount(c, session, "Account linked. Allow up to a minute for changes to appear.");
+    delete session.profile;
+    return showAccount(c, session, "Profile linked.");
   }
   return c.text("Invalid action", 400);
 });

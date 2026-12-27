@@ -1,22 +1,32 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readAccount, saveAccount } from "../src/account.ts";
+import { readAccounts, saveAccounts, authorizedAccounts } from "../src/account.ts";
 import { open, seal } from "../src/seal.ts";
 
-test("credentials are encrypted, tied to an Access subject, and removable", async () => {
-  const rows = new Map();
-  const env = { COOKIE_ENCRYPTION_KEY: "fixture", OAUTH_KV: {
-    get: k => rows.get(k), put: (k,v) => rows.set(k,v), delete: k => rows.delete(k)
-  }};
-  await saveAccount(env, "alice", "test-device-token");
-  assert.equal(await readAccount(env, "alice"), "test-device-token");
-  assert.equal(await readAccount(env, "bob"), null);
-  const encrypted = [...rows.values()][0];
-  assert.ok(!encrypted.includes("test-device-token"));
-  rows.set("audible:v1:bob", encrypted);
-  await assert.rejects(readAccount(env, "bob"));
-  await saveAccount(env, "alice", null);
-  assert.equal(await readAccount(env, "alice"), null);
+import { storage } from "./storage.mjs";
+
+test("migrate one link without widening old grants or accepting stale edits", async () => {
+  const env = storage();
+  const key = "audible:v1:alice";
+  const auth = JSON.stringify({locale_code:"uk",adp_token:"private-fixture"});
+  env.rows.set(key, await seal(auth, "test", key));
+  const initial = await readAccounts(env,"alice");
+  assert.equal(initial.primary_profile,"uk");
+  const edited = structuredClone(initial);
+  edited.worker_profiles.push({name:"work", auth: JSON.stringify({locale_code:"us"})});
+  edited.primary_profile = "work";
+  assert.ok(await saveAccounts(env,"alice",edited));
+  assert.equal(await saveAccounts(env,"alice",initial),false);
+  assert.equal(env.rows.has(key),false);
+  const current = await readAccounts(env,"alice");
+  assert.equal(authorizedAccounts(current,true).worker_profiles.length,2);
+  assert.equal(authorizedAccounts(current,false).primary_profile,"uk");
+  assert.equal(authorizedAccounts(current,false).worker_profiles.length,1);
+  assert.equal((await readAccounts(env,"bob")).worker_profiles.length,0);
+  const encrypted = env.records.get(key);
+  assert.ok(!encrypted.ciphertext.includes("private-fixture"));
+  env.records.set("audible:v1:bob",encrypted);
+  await assert.rejects(readAccounts(env,"bob"));
 });
 
 test("Access and account cookies cannot be substituted", async () => {
