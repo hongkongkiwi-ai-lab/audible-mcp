@@ -128,6 +128,18 @@ pub struct ProfileOnlyParams {
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct BeginLoginParams {
+    /// Audible marketplace country code (e.g. "us", "uk", "de", "fr", "ca", "it", "au", "in", "jp", "es", "br"). Defaults to "us".
+    pub locale: Option<String>,
+    /// Sign in using a legacy Audible username instead of an Amazon account (US/UK/DE only).
+    #[serde(default)]
+    pub with_username: bool,
+    /// Whether to open the OAuth sign-in URL directly in the local browser (true) or only return the link for the user to open (false, default). On remote/WASM hosts, always returns the link.
+    #[serde(default)]
+    pub launch_browser: bool,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct GetLibraryParams {
     /// Search up to six named profiles instead of profile. Pagination applies separately to each library.
     pub profiles: Option<Vec<String>>,
@@ -1111,6 +1123,72 @@ impl AudibleMcpServer {
     )]
     async fn list_profiles(&self) -> Result<CallToolResult, McpError> {
         json_result(self.profiles_info())
+    }
+
+    #[tool(
+        description = "Generate an Audible OAuth PKCE sign-in link for a marketplace. Set launch_browser=true to open it directly in the local browser, or launch_browser=false (default) to only return the URL so the user can open it themselves.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn begin_login(
+        &self,
+        Parameters(p): Parameters<BeginLoginParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let locale_code = p.locale.as_deref().unwrap_or("us");
+        let locale =
+            crate::locale::Locale::from_country_code(locale_code).map_err(to_mcp_err)?;
+        let session = crate::auth::build_oauth_session(locale, None, p.with_username)
+            .map_err(to_mcp_err)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (launched, launch_error) = if p.launch_browser {
+            match crate::auth::open_url_in_browser(&session.oauth_url) {
+                Ok(()) => (true, None),
+                Err(err) => (false, Some(err)),
+            }
+        } else {
+            (false, None)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (launched, launch_error) = (
+            false,
+            p.launch_browser.then(|| {
+                "Local browser launch is unavailable in the remote Cloudflare Worker; returning the login link instead."
+                    .to_string()
+            }),
+        );
+        let cli_command = if p.with_username {
+            format!(
+                "audible-mcp auth --locale {} --with-username",
+                session.locale.country_code
+            )
+        } else {
+            format!("audible-mcp auth --locale {}", session.locale.country_code)
+        };
+        let mut payload = json!({
+            "state": if launched { "browser_launched" } else { "link_ready" },
+            "launched": launched,
+            "locale": session.locale.country_code,
+            "domain": session.locale.domain,
+            "with_username": session.with_username,
+            "oauth_url": session.oauth_url,
+            "cli_command": cli_command,
+            "next_steps": [
+                if launched {
+                    "Complete sign-in in the opened browser window (it will land on a 'Page Not Found' URL containing openid.oa2.authorization_code).".to_string()
+                } else {
+                    format!("Open {} in your browser and sign in to Amazon/Audible.", session.oauth_url)
+                },
+                format!("For interactive terminal setup that saves credentials locally, run `{cli_command}` (add `--launch-browser` to auto-open the URL)."),
+            ]
+        });
+        if let Some(err) = launch_error {
+            payload["launch_note"] = json!(err);
+        }
+        json_result(payload)
     }
 
     #[tool(
@@ -3406,4 +3484,38 @@ pub fn build_http_router_with_config(server: AudibleMcpServer, config: HttpRoute
     health_router
         .merge(mcp_router)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+}
+
+#[cfg(test)]
+mod begin_login_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn begin_login_link_only_returns_oauth_url_without_launching() {
+        let server = AudibleMcpServer::new();
+        let res = server
+            .begin_login(Parameters(BeginLoginParams {
+                locale: Some("uk".to_string()),
+                with_username: false,
+                launch_browser: false,
+            }))
+            .await
+            .expect("begin_login should succeed");
+        let text = res
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .map(|t| t.text.as_str())
+            .expect("text content");
+        let body: serde_json::Value = serde_json::from_str(text).expect("valid json");
+        assert_eq!(body["state"], "link_ready");
+        assert_eq!(body["launched"], false);
+        assert_eq!(body["locale"], "uk");
+        assert!(
+            body["oauth_url"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("https://www.amazon.co.uk/ap/signin?")
+        );
+    }
 }

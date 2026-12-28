@@ -447,13 +447,13 @@ async fn test_mcp_protocol_server_roundtrip_tools_and_resources() {
 
     let client = ().serve(client_io).await.expect("connect MCP client");
 
-    // 1. Verify all 63 tools are exposed in eager mode (purchasing tools removed)
+    // 1. Verify all 64 tools are exposed in eager mode (purchasing tools removed)
     let tools = client.list_all_tools().await.expect("list_all_tools");
     let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert_eq!(
         tool_names.len(),
-        63,
-        "expected 63 tools, got {}: {:?}",
+        64,
+        "expected 64 tools, got {}: {:?}",
         tool_names.len(),
         tool_names
     );
@@ -1124,7 +1124,7 @@ async fn test_mcp_lazy_mode_meta_tools_and_zero_startup_io() {
         .expect("search_tools");
     let search_json: Value =
         serde_json::from_str(search_res.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(search_json["total_tools"], 63);
+    assert_eq!(search_json["total_tools"], 64);
     assert!(
         search_json["tools"]
             .as_array()
@@ -1876,7 +1876,7 @@ async fn test_mcp_tools_expose_annotations() {
     });
     let client = ().serve(client_io).await.expect("connect MCP client");
     let tools = client.list_all_tools().await.expect("list_all_tools");
-    assert_eq!(tools.len(), 63);
+    assert_eq!(tools.len(), 64);
 
     // Every tool should carry ToolAnnotations
     for tool in &tools {
