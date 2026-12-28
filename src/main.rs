@@ -128,6 +128,9 @@ enum Commands {
         /// Optional encryption password (otherwise prompted interactively if --encrypt is set).
         #[arg(long, env = "AUDIBLE_AUTH_PASSWORD")]
         password: Option<String>,
+        /// Automatically open the OAuth sign-in URL in the default local browser (omit to only print the URL).
+        #[arg(long, default_value_t = false)]
+        launch_browser: bool,
     },
     /// Inspect configured Audible profiles and optionally verify live API access.
     Doctor {
@@ -500,6 +503,7 @@ async fn main() -> Result<()> {
             encrypt,
             format,
             password,
+            launch_browser,
         } => {
             run_auth(
                 &locale,
@@ -509,6 +513,7 @@ async fn main() -> Result<()> {
                 encrypt,
                 format,
                 password,
+                launch_browser,
             )
             .await
         }
@@ -787,6 +792,7 @@ async fn run_healthcheck(url: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_auth(
     locale_code: &str,
     profile: &str,
@@ -795,6 +801,7 @@ async fn run_auth(
     encrypt: bool,
     format: EncryptFormat,
     password: Option<String>,
+    launch_browser: bool,
 ) -> Result<()> {
     let locale = Locale::from_country_code(locale_code)?;
     let session = build_oauth_session(locale.clone(), None, with_username)?;
@@ -803,7 +810,18 @@ async fn run_auth(
         "Audible OAuth PKCE Login (locale: {} / {})",
         locale.country_code, locale.domain
     );
-    eprintln!("\n1. Open this URL in your browser and sign in to Amazon/Audible:\n");
+    if launch_browser {
+        match audible_mcp::auth::open_url_in_browser(&session.oauth_url) {
+            Ok(()) => {
+                eprintln!("\n1. Opened sign-in URL in your default browser (fallback URL below):\n");
+            }
+            Err(err) => {
+                eprintln!("\n1. Could not auto-launch browser ({err}). Open this URL manually:\n");
+            }
+        }
+    } else {
+        eprintln!("\n1. Open this URL in your browser and sign in to Amazon/Audible:\n");
+    }
     println!("{}\n", session.oauth_url);
     eprintln!(
         "2. After signing in, your browser will land on a 'Page Not Found' URL containing `openid.oa2.authorization_code=...`."
