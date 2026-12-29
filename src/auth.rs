@@ -303,8 +303,44 @@ pub struct ProfileEntry {
     pub auth_file: String,
     #[serde(default)]
     pub country_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
+}
+
+fn redact_profile_proxy(raw: &str) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::proxy::redact_proxy_url(raw)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let trimmed = raw.trim();
+        if let Some((scheme, rest)) = trimmed.split_once("://") {
+            let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let (authority, suffix) = rest.split_at(authority_end);
+            if let Some((_, host_port)) = authority.rsplit_once('@') {
+                return format!("{scheme}://***@{host_port}{suffix}");
+            }
+        }
+        trimmed.to_string()
+    }
+}
+
+fn serialize_redacted_proxy<S>(
+    proxy: &Option<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match proxy {
+        Some(raw) => serializer.serialize_some(&redact_profile_proxy(raw)),
+        None => serializer.serialize_none(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -313,6 +349,14 @@ pub struct ResolvedAuthConfig {
     pub auth_file: PathBuf,
     pub profile: Option<String>,
     pub locale: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_redacted_proxy"
+    )]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
 }
 
 /// Return the default Audible config directory (`AUDIBLE_CONFIG_DIR`, `~/.audible`, or OS config dir).
@@ -433,12 +477,15 @@ pub fn save_profile_to_config(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| auth_file.to_string_lossy().into_owned());
 
+    let existing = cfg.profile.get(profile_name).cloned();
     cfg.profile.insert(
         profile_name.to_string(),
         ProfileEntry {
             auth_file: rel_or_abs,
             country_code: Some(country_code.to_string()),
-            extra: BTreeMap::new(),
+            proxy: existing.as_ref().and_then(|e| e.proxy.clone()),
+            no_proxy: existing.as_ref().and_then(|e| e.no_proxy.clone()),
+            extra: existing.map(|e| e.extra).unwrap_or_default(),
         },
     );
 
@@ -529,6 +576,8 @@ pub fn resolve_auth_config(profile: Option<&str>) -> Result<ResolvedAuthConfig> 
             auth_file: path,
             profile: None,
             locale: env_locale,
+            proxy: None,
+            no_proxy: None,
         });
     }
 
@@ -570,6 +619,8 @@ pub fn resolve_auth_config(profile: Option<&str>) -> Result<ResolvedAuthConfig> 
                 auth_file: path,
                 profile: Some(sel),
                 locale: entry.country_code.clone().or(env_locale),
+                proxy: entry.proxy.clone(),
+                no_proxy: entry.no_proxy.clone(),
             });
         }
     }
@@ -588,6 +639,8 @@ pub fn resolve_auth_config(profile: Option<&str>) -> Result<ResolvedAuthConfig> 
             auth_file: fallback,
             profile: None,
             locale: env_locale,
+            proxy: None,
+            no_proxy: None,
         });
     }
 
@@ -627,6 +680,8 @@ pub fn load_authenticator(
                 auth_file: PathBuf::from("<env:AUDIBLE_AUTH_JSON>"),
                 profile: None,
                 locale: env_locale.or_else(|| auth.data.locale_code.clone()),
+                proxy: None,
+                no_proxy: None,
             };
             return Ok((auth, resolved));
         }
@@ -670,6 +725,8 @@ pub fn list_profiles_info() -> Value {
                 "auth_file": p.to_string_lossy(),
                 "auth_file_exists": exists,
                 "file_format": file_format,
+                "proxy": entry.proxy.as_deref().map(redact_profile_proxy),
+                "no_proxy": entry.no_proxy,
             }));
         }
     }

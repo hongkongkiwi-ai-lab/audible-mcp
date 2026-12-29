@@ -813,7 +813,9 @@ async fn run_auth(
     if launch_browser {
         match audible_mcp::auth::open_url_in_browser(&session.oauth_url) {
             Ok(()) => {
-                eprintln!("\n1. Opened sign-in URL in your default browser (fallback URL below):\n");
+                eprintln!(
+                    "\n1. Opened sign-in URL in your default browser (fallback URL below):\n"
+                );
             }
             Err(err) => {
                 eprintln!("\n1. Could not auto-launch browser ({err}). Open this URL manually:\n");
@@ -910,7 +912,11 @@ async fn run_deregister(
     password: Option<&str>,
 ) -> Result<()> {
     let (mut auth, resolved) = load_authenticator(profile, password)?;
-    let http = audible_mcp::proxy::apply_proxy(
+    let http = audible_mcp::proxy::ProxyConfig::for_account(
+        resolved.proxy.as_deref(),
+        resolved.no_proxy.as_deref(),
+    )
+    .apply(
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30)),

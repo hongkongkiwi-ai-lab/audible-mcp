@@ -131,6 +131,8 @@ fn build_server(
                 auth_file: std::path::PathBuf::from("<worker:linked>"),
                 profile: Some(profile.name.clone()),
                 locale: Some(country.clone()),
+                proxy: None,
+                no_proxy: None,
             };
             let client = AudibleClient::from_authenticator(auth, Some(&resolved))
                 .map_err(|_| "Unable to initialize linked profile")?;
@@ -160,6 +162,8 @@ fn build_server(
         auth_file: std::path::PathBuf::from("<worker:AUDIBLE_AUTH_JSON>"),
         profile: None,
         locale: loc.or_else(|| auth.data.locale_code.clone()),
+        proxy: None,
+        no_proxy: None,
     };
 
     let country = auth.locale.country_code.clone();
