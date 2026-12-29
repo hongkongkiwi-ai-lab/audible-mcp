@@ -1139,10 +1139,9 @@ impl AudibleMcpServer {
         Parameters(p): Parameters<BeginLoginParams>,
     ) -> Result<CallToolResult, McpError> {
         let locale_code = p.locale.as_deref().unwrap_or("us");
-        let locale =
-            crate::locale::Locale::from_country_code(locale_code).map_err(to_mcp_err)?;
-        let session = crate::auth::build_oauth_session(locale, None, p.with_username)
-            .map_err(to_mcp_err)?;
+        let locale = crate::locale::Locale::from_country_code(locale_code).map_err(to_mcp_err)?;
+        let session =
+            crate::auth::build_oauth_session(locale, None, p.with_username).map_err(to_mcp_err)?;
         #[cfg(not(target_arch = "wasm32"))]
         let (launched, launch_error) = if p.launch_browser {
             match crate::auth::open_url_in_browser(&session.oauth_url) {

@@ -499,8 +499,7 @@ mod tests {
             assert!(cfg.apply(reqwest::Client::builder()).is_ok());
 
             // CLI bypass overrides env proxies
-            let cfg_cli =
-                ProxyConfig::from_sources(Some(sentinel), None, |k| env.get(k).cloned());
+            let cfg_cli = ProxyConfig::from_sources(Some(sentinel), None, |k| env.get(k).cloned());
             assert!(cfg_cli.explicit_all.is_none());
             assert!(cfg_cli.http_proxy.is_none());
             assert!(cfg_cli.https_proxy.is_none());
@@ -546,13 +545,19 @@ mod tests {
             Some("cli.local"),
             |k| env.get(k).cloned(),
         );
-        assert_eq!(cfg_cli.explicit_all.as_deref(), Some("http://cli.proxy:9090"));
+        assert_eq!(
+            cfg_cli.explicit_all.as_deref(),
+            Some("http://cli.proxy:9090")
+        );
         assert_eq!(cfg_cli.no_proxy.as_deref(), Some("acct.local"));
 
         // 3. Neither account nor CLI -> falls back to env
         let cfg_env =
             ProxyConfig::for_account_with_sources(None, None, None, None, |k| env.get(k).cloned());
-        assert_eq!(cfg_env.explicit_all.as_deref(), Some("http://mcp.proxy:8080"));
+        assert_eq!(
+            cfg_env.explicit_all.as_deref(),
+            Some("http://mcp.proxy:8080")
+        );
         assert_eq!(cfg_env.no_proxy.as_deref(), Some("env.local"));
     }
 }

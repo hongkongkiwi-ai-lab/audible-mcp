@@ -813,7 +813,9 @@ async fn run_auth(
     if launch_browser {
         match audible_mcp::auth::open_url_in_browser(&session.oauth_url) {
             Ok(()) => {
-                eprintln!("\n1. Opened sign-in URL in your default browser (fallback URL below):\n");
+                eprintln!(
+                    "\n1. Opened sign-in URL in your default browser (fallback URL below):\n"
+                );
             }
             Err(err) => {
                 eprintln!("\n1. Could not auto-launch browser ({err}). Open this URL manually:\n");
