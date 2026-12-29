@@ -579,7 +579,11 @@ impl AudibleClient {
         resolved: Option<&ResolvedAuthConfig>,
     ) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
-        let http = crate::proxy::apply_proxy(
+        let http = crate::proxy::ProxyConfig::for_account(
+            resolved.and_then(|r| r.proxy.as_deref()),
+            resolved.and_then(|r| r.no_proxy.as_deref()),
+        )
+        .apply(
             reqwest::Client::builder()
                 // Never forward ADP headers or follow asset redirects to an unchecked host.
                 .redirect(reqwest::redirect::Policy::none())

@@ -910,7 +910,11 @@ async fn run_deregister(
     password: Option<&str>,
 ) -> Result<()> {
     let (mut auth, resolved) = load_authenticator(profile, password)?;
-    let http = audible_mcp::proxy::apply_proxy(
+    let http = audible_mcp::proxy::ProxyConfig::for_account(
+        resolved.proxy.as_deref(),
+        resolved.no_proxy.as_deref(),
+    )
+    .apply(
         reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(30)),
